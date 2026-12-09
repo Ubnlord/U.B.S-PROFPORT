@@ -7,6 +7,7 @@ import { CreateAccountView } from './components/CreateAccountView.tsx';
 import { ClientLoginView } from './components/ClientLoginView.tsx';
 import { UserDashboard } from './components/UserDashboard.tsx';
 import { AdminPortal } from './components/AdminPortal.tsx';
+import { AdminLogin } from './components/AdminLogin.tsx';
 import { supabase } from './lib/supabase.ts';
 import { loadUserDashboard, toLegacyDashboard } from './lib/dashboard.ts';
 
@@ -108,11 +109,11 @@ export default function App() {
 
   if(loading) return <div className="min-h-screen grid place-items-center bg-slate-950 text-white">Loading secure session…</div>;
 
-  if(viewMode==='home') return <HomePage t={t} language={language} onChangeLanguage={handleChangeLanguage} darkMode={darkMode} onToggleDarkMode={()=>setDarkMode(v=>!v)} ratesData={ratesData} onOpenClientPortal={()=>navigateToView('user')} onOpenCreateAccount={()=>navigateToView('register')}/>;
+  if(viewMode==='home') return <><div className="bg-amber-100 px-4 py-2 text-center text-xs font-semibold text-amber-950">DEMO SIMULATION ONLY · No real bank, deposits, custody, cards, payments or money transfers.</div><HomePage t={t} language={language} onChangeLanguage={handleChangeLanguage} darkMode={darkMode} onToggleDarkMode={()=>setDarkMode(v=>!v)} ratesData={ratesData} onOpenClientPortal={()=>navigateToView('user')} onOpenCreateAccount={()=>navigateToView('register')}/></>;
 
-  if(viewMode==='register') return <CreateAccountView t={t} language={language} onChangeLanguage={handleChangeLanguage} darkMode={darkMode} onToggleDarkMode={()=>setDarkMode(v=>!v)} onBackHome={()=>navigateToView('home')} onOpenClientLogin={()=>navigateToView('user')} onSubmitCreateAccount={createAccount}/>;
+  if(viewMode==='register') return <><div className="bg-amber-100 px-4 py-2 text-center text-xs font-semibold text-amber-950">DEMO SIMULATION ONLY · Do not submit real financial or payment information.</div><CreateAccountView t={t} language={language} onChangeLanguage={handleChangeLanguage} darkMode={darkMode} onToggleDarkMode={()=>setDarkMode(v=>!v)} onBackHome={()=>navigateToView('home')} onOpenClientLogin={()=>navigateToView('user')} onSubmitCreateAccount={createAccount}/></>;
 
-  if(viewMode==='admin' && !adminMode) return <ClientLoginView t={t} language={language} onChangeLanguage={handleChangeLanguage} darkMode={darkMode} onToggleDarkMode={()=>setDarkMode(v=>!v)} onBackHome={()=>navigateToView('home')} onOpenCreateAccount={()=>navigateToView('register')} onLoginSubmit={loginAdmin}/>;
+  if(viewMode==='admin' && !adminMode) return <AdminLogin onSubmit={loginAdmin} onBack={()=>navigateToView('home')}/>;
 
   if(viewMode==='admin' && adminMode) return <AdminPortal email={sessionUser?.email||''} rows={adminRows} onLogout={signOut}/>;
 
