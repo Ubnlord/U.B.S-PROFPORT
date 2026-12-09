@@ -75,6 +75,13 @@ const PORT = Number(process.env.PORT) || 3000;
 
 app.use(express.json({ limit: '4mb' }));
 
+// Disable legacy custom-auth and banking transaction endpoints. The React client now
+// uses Supabase Auth and RLS-backed demo records directly.
+app.use('/api', (req, res, next) => {
+  if (req.path === '/health' || req.path === '/rates' || req.path === '/assistant/chat') return next();
+  return res.status(410).json({ error: 'This legacy endpoint is retired. Use the Supabase-backed simulation client.' });
+});
+
 // Cached live FX rates (5-minute TTL)
 let cachedRates: ExchangeRateData | null = null;
 let lastFetchedAt = 0;
