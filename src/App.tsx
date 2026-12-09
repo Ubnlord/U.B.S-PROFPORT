@@ -69,7 +69,7 @@ export default function App() {
     const {data,error}=await supabase.auth.signUp({
       email:payload.email.trim().toLowerCase(),
       password:payload.password,
-      options:{data:{full_name:payload.fullName,phone:payload.phone,country:payload.country,county:payload.county,home_address:payload.homeAddress,city:payload.city,state:payload.state,postal_code:payload.postalCode,account_type:payload.accountType,preferred_currency:payload.preferredCurrency,preferred_language:payload.preferredLanguage}}
+      options:{data:{full_name:payload.fullName,phone:payload.phone,country:payload.country,county:payload.county,home_address:payload.homeAddress,city:payload.city,state:payload.state,postal_code:payload.postalCode,account_type:payload.accountType,preferred_language:payload.preferredLanguage}}
     });
     if(error) return {ok:false,error:error.message};
     setLanguage(payload.preferredLanguage);
@@ -114,7 +114,7 @@ export default function App() {
   if(!sessionUser || !dashboard) return <ClientLoginView t={t} language={language} onChangeLanguage={handleChangeLanguage} darkMode={darkMode} onToggleDarkMode={()=>setDarkMode(v=>!v)} onBackHome={()=>navigateToView('home')} onOpenCreateAccount={()=>navigateToView('register')} onLoginSubmit={login}/>;
 
   return <><div className="bg-amber-100 px-4 py-2 text-center text-xs font-semibold text-amber-950">DEMO SIMULATION ONLY · Balances and products are illustrative; no real money or payment services.</div><UserDashboard t={t} data={dashboard} ratesData={ratesData} language={language} onChangeLanguage={handleChangeLanguage} darkMode={darkMode} onToggleDarkMode={()=>setDarkMode(v=>!v)} onLogout={signOut}
-    onSwitchCurrency={async(currency)=>{const {error}=await supabase.from('user_profiles').update({preferred_currency:currency}).eq('id',sessionUser.id);if(!error) await refreshUser(sessionUser);return {ok:!error,error:error?.message};}}
+    onSwitchCurrency={async()=>({ok:false,error:'Currency conversion is not enabled in this simulation yet.'})}
     onVerifyClearanceCode={disabledDemoAction} onWireTransfer={disabledDemoAction} onInternalTransfer={disabledDemoAction} onRequestDepositOrWithdraw={disabledDemoAction} onPayBill={disabledDemoAction}
     onApplyLoan={async(payload)=>{const {error}=await supabase.from('loans').insert({user_id:sessionUser.id,amount:payload.amount,currency:payload.currency,term_months:payload.termMonths,purpose:payload.purpose,is_simulated:true});if(!error)await refreshUser(sessionUser);return {ok:!error,error:error?.message};}}
     onInvest={async(payload)=>{const {error}=await supabase.from('investments').insert({user_id:sessionUser.id,plan_name:payload.planName,asset_class:payload.assetClass,currency:payload.currency,amount_invested:payload.amount,apy_percent:payload.apyPercent,is_simulated:true});if(!error)await refreshUser(sessionUser);return {ok:!error,error:error?.message};}}
