@@ -1,4 +1,5 @@
 import express from 'express';
+import { createClient } from '@supabase/supabase-js';
 import dotenv from 'dotenv';
 import path from 'path';
 import { fileURLToPath } from 'url';
@@ -157,10 +158,100 @@ app.post('/api/assistant/chat', async (req, res) => {
   }
 });
 
-// Only the public health, FX-rate, and assistant endpoints remain on the legacy server.
+// One-time identity migration: validate the submitted password against the legacy scrypt hash,
+ // then create a Supabase Auth identity. Only verified profile fields are copied; legacy
+ // balances, cards, transactions, loans, investments, and fee records are never imported.
+const legacyMigrationAttempts = new Map<string, { count: number; resetAt: number }>();
+app.post('/api/auth/migrate-legacy', async (req, res) => {
+  const ip = req.ip || req.socket.remoteAddress || 'unknown';
+  const now = Date.now();
+  const current = legacyMigrationAttempts.get(ip);
+  if (current && current.resetAt > now && current.count >= 5) {
+    return res.status(429).json({ error: 'Too many migration attempts. Please try again later.' });
+  }
+  if (!current || current.resetAt <= now) legacyMigrationAttempts.set(ip, { count: 1, resetAt: now + 15 * 60 * 1000 });
+  else current.count += 1;
+
+  const email = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
+  const password = typeof req.body?.password === 'string' ? req.body.password : '';
+  if (!email || !password || email.length > 320 || password.length > 256) {
+    return res.status(400).json({ error: 'Enter your existing email address and password.' });
+  }
+
+  try {
+    const legacy = await authenticateClientUser(email, password);
+    if (!legacy.ok) return res.status(401).json({ error: 'The existing account credentials could not be verified.' });
+    const oldUser = legacy.user;
+    if (oldUser.status !== 'active') return res.status(403).json({ error: 'This legacy account is not active. Contact support.' });
+
+    const supabaseUrl = process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL;
+    const serviceKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
+    if (!supabaseUrl || !serviceKey) {
+      return res.status(503).json({ error: 'Secure account migration is not configured on the server yet.' });
+    }
+    const adminClient = createClient(supabaseUrl, serviceKey, {
+      auth: { persistSession: false, autoRefreshToken: false },
+    });
+    const metadata = {
+      full_name: oldUser.fullName,
+      phone: oldUser.phone,
+      county: oldUser.county,
+      country: oldUser.country,
+      home_address: oldUser.homeAddress,
+      city: oldUser.city,
+      state: oldUser.state,
+      postal_code: oldUser.postalCode,
+      date_of_birth: oldUser.dateOfBirth,
+      occupation: oldUser.occupation,
+      account_type: oldUser.accountType,
+      preferred_currency: oldUser.preferredCurrency,
+      preferred_language: oldUser.preferredLanguage,
+    };
+    const { data: created, error: createError } = await adminClient.auth.admin.createUser({
+      email, password, email_confirm: true, user_metadata: metadata,
+    });
+    let authUser = created.user;
+    if (createError) {
+      const { data: existingSignIn } = await adminClient.auth.signInWithPassword({ email, password });
+      if (existingSignIn.user) {
+        authUser = existingSignIn.user;
+      } else {
+        return res.status(409).json({ error: 'This email already has a Supabase account. Try signing in directly or use account recovery.' });
+      }
+    }
+    if (!authUser) return res.status(500).json({ error: 'Supabase did not return the migrated customer identity.' });
+
+    const { error: profileError } = await adminClient.from('profiles').upsert({
+      id: authUser.id,
+      full_name: oldUser.fullName || '',
+      phone: oldUser.phone,
+      county: oldUser.county,
+      country: oldUser.country,
+      home_address: oldUser.homeAddress,
+      city: oldUser.city,
+      state: oldUser.state,
+      postal_code: oldUser.postalCode,
+      date_of_birth: oldUser.dateOfBirth,
+      occupation: oldUser.occupation,
+      account_type: oldUser.accountType,
+      preferred_currency: oldUser.preferredCurrency,
+      preferred_language: oldUser.preferredLanguage,
+    }, { onConflict: 'id' });
+    if (profileError) {
+      console.error('Legacy customer profile migration failed:', profileError.message);
+      return res.status(202).json({ ok: true, profilePending: true, message: 'Your identity was migrated. Sign in to complete profile synchronization.' });
+    }
+    return res.json({ ok: true, migrated: true });
+  } catch (error) {
+    console.error('Legacy customer migration failed:', error instanceof Error ? error.message : 'Unknown error');
+    return res.status(500).json({ error: 'The existing account could not be migrated. Please try again later.' });
+  }
+});
+
+// Only health, FX-rate, assistant, and verified one-time identity migration endpoints remain on the legacy server.
 // All customer records now go directly through Supabase Auth + RLS; legacy banking/admin APIs are disabled.
 app.use('/api', (req, res, next) => {
-  if (req.path === '/health' || req.path === '/rates' || req.path === '/assistant/chat') return next();
+  if (req.path === '/health' || req.path === '/rates' || req.path === '/assistant/chat' || req.path === '/auth/migrate-legacy') return next();
   return res.status(410).json({ error: 'This legacy endpoint has been retired.' });
 });
 
