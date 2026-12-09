@@ -138,8 +138,19 @@ export default function App() {
     darkMode={darkMode} onToggleDarkMode={() => setDarkMode(v => !v)}
     onBackHome={() => navigateToView('home')} onOpenCreateAccount={() => navigateToView('register')}
     onLoginSubmit={async ({ email, password }) => {
-      const { data, error } = await supabase.auth.signInWithPassword({ email: email.trim().toLowerCase(), password });
-      if (error) return { ok: false, error: error.message };
+      let { data, error } = await supabase.auth.signInWithPassword({ email: email.trim().toLowerCase(), password });
+      if (error) {
+        const migrationResponse = await fetch('/api/auth/migrate-legacy', {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ email: email.trim().toLowerCase(), password }),
+        });
+        const migration = await migrationResponse.json().catch(() => ({}));
+        if (!migrationResponse.ok && migrationResponse.status !== 202) {
+          return { ok: false, error: migration.error || 'Sign-in failed. Existing account migration is unavailable.' };
+        }
+        ({ data, error } = await supabase.auth.signInWithPassword({ email: email.trim().toLowerCase(), password }));
+        if (error) return { ok: false, error: 'Account migration was accepted, but sign-in could not be completed. Use password recovery or try again.' };
+      }
       setUser(data.user);
       try {
         const metadata = data.user.user_metadata ?? {};
