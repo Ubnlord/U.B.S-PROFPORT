@@ -6,6 +6,7 @@ import { LANGUAGES, type TranslationKeys } from '../utils/i18n.ts';
 interface ClientLoginViewProps {
   t: TranslationKeys;
   language: LanguageCode;
+  message?: string;
   onChangeLanguage: (lang: LanguageCode) => void;
   darkMode: boolean;
   onToggleDarkMode: () => void;
@@ -20,6 +21,7 @@ interface ClientLoginViewProps {
 export const ClientLoginView: React.FC<ClientLoginViewProps> = ({
   t,
   language,
+  message,
   onChangeLanguage,
   darkMode,
   onToggleDarkMode,
@@ -105,8 +107,14 @@ export const ClientLoginView: React.FC<ClientLoginViewProps> = ({
             {t.clientSignInTitle}
           </h1>
           <p className="mt-1.5 text-sm text-slate-600 dark:text-slate-300">
-            Sign in with your registered UBS-PROFORT email address and password to access your private banking portal.
+            Sign in with your registered email address and password to access your customer profile and saved records.
           </p>
+
+          {message && (
+            <div role="status" className="mt-5 rounded-xl border border-emerald-300 dark:border-emerald-800 bg-emerald-50 dark:bg-emerald-950/40 px-4 py-3 text-xs text-emerald-800 dark:text-emerald-200">
+              {message}
+            </div>
+          )}
 
           {errorMsg && (
             <div
@@ -179,7 +187,7 @@ export const ClientLoginView: React.FC<ClientLoginViewProps> = ({
 
           <div className="mt-6 border-t border-slate-200 dark:border-slate-800 pt-5 flex items-center justify-between gap-3">
             <span className="text-xs text-slate-600 dark:text-slate-400">
-              New to UBS-PROFORT?
+              Need a customer profile?
             </span>
             <button
               type="button"
