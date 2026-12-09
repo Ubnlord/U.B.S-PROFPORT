@@ -166,7 +166,7 @@ export const CreateAccountView: React.FC<CreateAccountViewProps> = ({
           <div className="lg:col-span-8 rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 sm:p-8">
             <div className="border-b border-slate-200 dark:border-slate-800 pb-5">
               <div className="text-xs font-medium text-amber-600 dark:text-amber-400">
-                UBS-PROFORT Client Onboarding
+                Customer Profile Registration
               </div>
               <h1 className="mt-1.5 font-display text-2xl sm:text-3xl font-bold tracking-tight text-slate-900 dark:text-white">
                 {t.createAccountTitle}
