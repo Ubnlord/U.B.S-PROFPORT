@@ -113,7 +113,7 @@ export default function App() {
 
   if(!sessionUser || !dashboard) return <ClientLoginView t={t} language={language} onChangeLanguage={handleChangeLanguage} darkMode={darkMode} onToggleDarkMode={()=>setDarkMode(v=>!v)} onBackHome={()=>navigateToView('home')} onOpenCreateAccount={()=>navigateToView('register')} onLoginSubmit={login}/>;
 
-  return <UserDashboard t={t} data={dashboard} ratesData={ratesData} language={language} onChangeLanguage={handleChangeLanguage} darkMode={darkMode} onToggleDarkMode={()=>setDarkMode(v=>!v)} onLogout={signOut}
+  return <><div className="bg-amber-100 px-4 py-2 text-center text-xs font-semibold text-amber-950">DEMO SIMULATION ONLY · Balances and products are illustrative; no real money or payment services.</div><UserDashboard t={t} data={dashboard} ratesData={ratesData} language={language} onChangeLanguage={handleChangeLanguage} darkMode={darkMode} onToggleDarkMode={()=>setDarkMode(v=>!v)} onLogout={signOut}
     onSwitchCurrency={async(currency)=>{const {error}=await supabase.from('user_profiles').update({preferred_currency:currency}).eq('id',sessionUser.id);if(!error) await refreshUser(sessionUser);return {ok:!error,error:error?.message};}}
     onVerifyClearanceCode={disabledDemoAction} onWireTransfer={disabledDemoAction} onInternalTransfer={disabledDemoAction} onRequestDepositOrWithdraw={disabledDemoAction} onPayBill={disabledDemoAction}
     onApplyLoan={async(payload)=>{const {error}=await supabase.from('loans').insert({user_id:sessionUser.id,amount:payload.amount,currency:payload.currency,term_months:payload.termMonths,purpose:payload.purpose,is_simulated:true});if(!error)await refreshUser(sessionUser);return {ok:!error,error:error?.message};}}
@@ -121,5 +121,5 @@ export default function App() {
     onRedeemInvestment={disabledDemoAction} onToggleCardFreeze={async()=>{}} onSubmitCompliancePayment={disabledDemoAction}
     onSendSupport={async(subject,message)=>{const {error}=await supabase.from('support_messages').insert({user_id:sessionUser.id,subject,message,sender_role:'user'});if(!error)await refreshUser(sessionUser);return {ok:!error,error:error?.message};}}
     onUpdateProfile={async(payload)=>{const {error}=await supabase.from('user_profiles').update({full_name:payload.fullName,phone:payload.phone,country:payload.country,county:payload.county,home_address:payload.homeAddress,city:payload.city,state:payload.state,postal_code:payload.postalCode,occupation:payload.occupation,account_type:payload.accountType,preferred_currency:payload.preferredCurrency,preferred_language:payload.preferredLanguage,profile_image:payload.profileImage}).eq('id',sessionUser.id);if(!error)await refreshUser(sessionUser);return {ok:!error,error:error?.message};}}
-  />;
+  /></>;
 }
