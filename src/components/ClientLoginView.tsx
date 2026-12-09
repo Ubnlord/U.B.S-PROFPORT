@@ -105,7 +105,7 @@ export const ClientLoginView: React.FC<ClientLoginViewProps> = ({
             {t.clientSignInTitle}
           </h1>
           <p className="mt-1.5 text-sm text-slate-600 dark:text-slate-300">
-            Sign in with your registered UBS-PROFORT email address and password to access your private banking portal.
+            Sign in to access your saved profile and financial simulation records. No real banking or payment services are provided.
           </p>
 
           {errorMsg && (
