@@ -1,6 +1,4 @@
-import Reac
-
-          {successMsg && <div role="status" className="mt-5 rounded-xl border border-emerald-300 dark:border-emerald-800 bg-emerald-50 dark:bg-emerald-950/40 px-4 py-3 text-xs text-emerald-800 dark:text-emerald-200">{successMsg}</div>}t, { useState } from 'react';
+import React, { useState } from 'react';
 import {
   ArrowLeft,
   CreditCard,
@@ -187,6 +185,8 @@ export const CreateAccountView: React.FC<CreateAccountViewProps> = ({
                 {errorMsg}
               </div>
             )}
+
+            {successMsg && <div role="status" className="mt-5 rounded-xl border border-emerald-300 dark:border-emerald-800 bg-emerald-50 dark:bg-emerald-950/40 px-4 py-3 text-sm text-emerald-800 dark:text-emerald-200">{successMsg}</div>}
 
             {successMsg && <div role="status" className="mt-5 rounded-xl border border-emerald-300 dark:border-emerald-800 bg-emerald-50 dark:bg-emerald-950/40 px-4 py-3 text-sm text-emerald-800 dark:text-emerald-200">{successMsg}</div>}
 
