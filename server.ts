@@ -159,6 +159,13 @@ app.post('/api/assistant/chat', async (req, res) => {
   }
 });
 
+// Only the public health, FX-rate, and assistant endpoints remain on the legacy server.
+// All customer records now go directly through Supabase Auth + RLS; legacy banking/admin APIs are disabled.
+app.use('/api', (req, res, next) => {
+  if (req.path === '/health' || req.path === '/rates' || req.path === '/assistant/chat') return next();
+  return res.status(410).json({ error: 'This legacy endpoint has been retired.' });
+});
+
 function isValidCurrency(val: unknown): val is CurrencyCode {
   return val === 'USD' || val === 'EUR' || val === 'JPY' || val === 'KRW';
 }
