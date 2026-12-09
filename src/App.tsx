@@ -31,11 +31,7 @@ export default function App() {
   };
 
   const refreshUser = async (user:any) => {
-    let result = await loadUserDashboard(user.id);
-    if (!result.accounts.length) {
-      await supabase.from('accounts').insert({ user_id: user.id, account_type: result.profile?.account_type || 'Private Checking', currency: result.profile?.preferred_currency || 'USD', balance: 0, is_simulated: true });
-      result = await loadUserDashboard(user.id);
-    }
+    const result = await loadUserDashboard(user.id);
     setDashboard(toLegacyDashboard(result));
     const pref = result.profile?.preferred_language;
     if (pref) setLanguage(pref as LanguageCode);
@@ -78,8 +74,6 @@ export default function App() {
     if(error) return {ok:false,error:error.message};
     setLanguage(payload.preferredLanguage);
     if(!data.session || !data.user) return {ok:true,error:'Check your email to confirm your account, then sign in.'};
-    const {error:accountError}=await supabase.from('accounts').insert({user_id:data.user.id,account_type:payload.accountType,currency:payload.preferredCurrency,balance:0,is_simulated:true});
-    if(accountError) return {ok:false,error:'Your login was created, but the demo account could not be initialized: '+accountError.message};
     await refreshUser(data.user);
     navigateToView('user');
     return {ok:true};
