@@ -6,13 +6,14 @@ import { HomePage } from './components/HomePage.tsx';
 import { CreateAccountView } from './components/CreateAccountView.tsx';
 import { ClientLoginView } from './components/ClientLoginView.tsx';
 import { CustomerRecordsPortal } from './components/CustomerRecordsPortal.tsx';
+import { AdminAccessView } from './components/AdminAccessView.tsx';
 import { supabase } from './lib/supabase.ts';
 
-type ViewMode = 'home' | 'register' | 'user';
+type ViewMode = 'home' | 'register' | 'user' | 'admin';
 export default function App() {
   const [viewMode, setViewMode] = useState<ViewMode>(() => {
     const params = new URLSearchParams(window.location.search);
-    return params.get('view') === 'register' ? 'register' : params.get('view') === 'user' ? 'user' : 'home';
+    return params.get('view') === 'register' ? 'register' : params.get('view') === 'user' ? 'user' : params.get('view') === 'admin' ? 'admin' : 'home';
   });
   const [language, setLanguage] = useState<LanguageCode>('en');
   const [darkMode, setDarkMode] = useState(true);
@@ -26,7 +27,7 @@ export default function App() {
   const t = getTranslator(language);
   const navigateToView = (next: ViewMode) => {
     setViewMode(next);
-    const url = next === 'register' ? '/?view=register' : next === 'user' ? '/?view=user' : '/';
+    const url = next === 'register' ? '/?view=register' : next === 'user' ? '/?view=user' : next === 'admin' ? '/?view=admin' : '/';
     window.history.pushState({}, '', url);
   };
   const loadProfile = async (authUser: any) => {
@@ -61,7 +62,7 @@ export default function App() {
   useEffect(() => {
     const onPopState = () => {
       const params = new URLSearchParams(window.location.search);
-      setViewMode(params.get('view') === 'register' ? 'register' : params.get('view') === 'user' ? 'user' : 'home');
+      setViewMode(params.get('view') === 'register' ? 'register' : params.get('view') === 'user' ? 'user' : params.get('view') === 'admin' ? 'admin' : 'home');
     };
     window.addEventListener('popstate', onPopState);
     return () => window.removeEventListener('popstate', onPopState);
@@ -131,6 +132,7 @@ export default function App() {
         return { ok: false, error: e instanceof Error ? e.message : 'Registration could not be completed.' };
       }
     }} />;
+  if (viewMode === 'admin') return <AdminAccessView onBackHome={() => navigateToView('home')} />;
   if (!supabase) return <main className="min-h-screen bg-slate-950 p-8 text-white"><h1 className="text-xl font-semibold">Customer sign in</h1><p className="mt-3 text-amber-300">{configError}</p><button className="mt-6 underline" onClick={() => navigateToView('home')}>Back to website</button></main>;
   if (!user) return <ClientLoginView t={t} language={language} message={authMessage} onChangeLanguage={setLanguage}
     darkMode={darkMode} onToggleDarkMode={() => setDarkMode(v => !v)}
