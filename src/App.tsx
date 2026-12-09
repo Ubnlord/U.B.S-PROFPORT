@@ -1,419 +1,126 @@
 import { useEffect, useState } from 'react';
-import type {
-  AdminDashboardPayload,
-  ExchangeRateData,
-  LanguageCode,
-  UserDashboardPayload,
-  UserStatus,
-} from './types/banking.ts';
-import {
-  DEFAULT_RATES,
-  resolveViewModeFromLocation,
-  type AppViewMode,
-} from './utils/bankingEngine.ts';
+import type { AdminDashboardPayload, ExchangeRateData, LanguageCode, UserDashboardPayload, UserStatus } from './types/banking.ts';
+import { DEFAULT_RATES, resolveViewModeFromLocation, type AppViewMode } from './utils/bankingEngine.ts';
 import { getTranslator } from './utils/i18n.ts';
 import { HomePage } from './components/HomePage.tsx';
 import { CreateAccountView } from './components/CreateAccountView.tsx';
 import { ClientLoginView } from './components/ClientLoginView.tsx';
-import { AdminLoginView } from './components/AdminLoginView.tsx';
 import { UserDashboard } from './components/UserDashboard.tsx';
-import { AdminDashboard } from './components/AdminDashboard.tsx';
+import { AdminPortal } from './components/AdminPortal.tsx';
+import { supabase } from './lib/supabase.ts';
+import { loadUserDashboard, toLegacyDashboard } from './lib/dashboard.ts';
 
 export default function App() {
-  const [viewMode, setViewMode] = useState<AppViewMode>(() =>
-    resolveViewModeFromLocation(window.location.pathname, window.location.search)
-  );
-
+  const [viewMode, setViewMode] = useState<AppViewMode>(() => resolveViewModeFromLocation(window.location.pathname, window.location.search));
   const [language, setLanguage] = useState<LanguageCode>('en');
-  const [darkMode, setDarkMode] = useState<boolean>(true);
-  const [ratesData, setRatesData] = useState<ExchangeRateData>({
-    base: 'USD',
-    rates: DEFAULT_RATES,
-    source: 'Reference Market Desk',
-    updatedAt: new Date().toISOString(),
-  });
-
-  // Session-only memory Bearer tokens (zero browser persistence)
-  const [clientToken, setClientToken] = useState<string | null>(null);
-  const [adminToken, setAdminToken] = useState<string | null>(null);
-  const [liveUserPayload, setLiveUserPayload] = useState<UserDashboardPayload | null>(null);
-  const [liveAdminPayload, setLiveAdminPayload] = useState<AdminDashboardPayload | null>(null);
-
+  const [darkMode, setDarkMode] = useState(true);
+  const [ratesData, setRatesData] = useState<ExchangeRateData>({base:'USD',rates:DEFAULT_RATES,source:'Reference rates for simulation only',updatedAt:new Date().toISOString()});
+  const [sessionUser, setSessionUser] = useState<any>(null);
+  const [dashboard, setDashboard] = useState<UserDashboardPayload|null>(null);
+  const [adminMode, setAdminMode] = useState(false);
+  const [adminRows, setAdminRows] = useState<any[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [notice, setNotice] = useState('');
   const t = getTranslator(language);
 
-  const navigateToView = (nextView: AppViewMode) => {
-    setViewMode(nextView);
-    const targetUrl =
-      nextView === 'admin'
-        ? '/admin'
-        : nextView === 'register'
-          ? '/?view=register'
-          : nextView === 'user'
-            ? '/?view=user'
-            : '/';
-    if (`${window.location.pathname}${window.location.search}` !== targetUrl) {
-      window.history.pushState({}, '', targetUrl);
-    }
+  const navigateToView = (next: AppViewMode) => {
+    setViewMode(next);
+    const url = next==='admin'?'/admin':next==='register'?'/?view=register':next==='user'?'/?view=user':'/';
+    if (window.location.pathname+window.location.search!==url) window.history.pushState({},'',url);
+  };
+
+  const refreshUser = async (user:any) => {
+    const result = await loadUserDashboard(user.id);
+    setDashboard(toLegacyDashboard(result));
+    const pref = result.profile?.preferred_language;
+    if (pref) setLanguage(pref as LanguageCode);
   };
 
   useEffect(() => {
-    const onPopState = () => {
-      setViewMode(resolveViewModeFromLocation(window.location.pathname, window.location.search));
-    };
-    window.addEventListener('popstate', onPopState);
-    return () => window.removeEventListener('popstate', onPopState);
-  }, []);
+    let active=true;
+    supabase.auth.getSession().then(async ({data}) => {
+      if (!active) return;
+      const user=data.session?.user ?? null;
+      setSessionUser(user);
+      if (user) await refreshUser(user);
+      setLoading(false);
+    }).catch(()=>setLoading(false));
+    const {data:{subscription}}=supabase.auth.onAuthStateChange((_event,session)=>{
+      setSessionUser(session?.user ?? null);
+      if (!session?.user) { setDashboard(null); setAdminMode(false); }
+      else { window.setTimeout(()=>refreshUser(session.user),0); }
+    });
+    const pop=()=>setViewMode(resolveViewModeFromLocation(window.location.pathname,window.location.search));
+    window.addEventListener('popstate',pop);
+    return ()=>{active=false;subscription.unsubscribe();window.removeEventListener('popstate',pop);};
+  },[]);
 
-  useEffect(() => {
-    if (darkMode) {
-      document.documentElement.classList.add('dark');
-    } else {
-      document.documentElement.classList.remove('dark');
-    }
-  }, [darkMode]);
+  useEffect(()=>{document.documentElement.classList.toggle('dark',darkMode);},[darkMode]);
 
-  useEffect(() => {
-    let active = true;
-    fetch('/api/rates')
-      .then((r) => r.json())
-      .then((data: ExchangeRateData) => {
-        if (active && data?.rates) {
-          setRatesData(data);
-        }
-      })
-      .catch(() => {});
-    return () => {
-      active = false;
-    };
-  }, []);
-
-  const authedRequest = async (
-    token: string | null,
-    url: string,
-    method: 'POST' | 'PATCH',
-    body: unknown
-  ): Promise<{ ok: boolean; error?: string }> => {
-    if (!token) return { ok: false, error: 'Authentication required. Please sign in.' };
-    try {
-      const resp = await fetch(url, {
-        method,
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${token}`,
-        },
-        body: JSON.stringify(body),
-      });
-      const json = (await resp.json()) as {
-        error?: string;
-        dashboard?: UserDashboardPayload;
-        overview?: AdminDashboardPayload;
-      };
-      if (!resp.ok) {
-        if (resp.status === 401) {
-          if (token === clientToken) {
-            setClientToken(null);
-            setLiveUserPayload(null);
-          } else if (token === adminToken) {
-            setAdminToken(null);
-            setLiveAdminPayload(null);
-          }
-        }
-        return { ok: false, error: json.error || 'Request failed' };
-      }
-      if (json.dashboard) {
-        setLiveUserPayload(json.dashboard);
-      }
-      if (json.overview) {
-        setLiveAdminPayload(json.overview);
-      }
-      return { ok: true };
-    } catch {
-      return { ok: false, error: 'Network error. Please retry.' };
-    }
+  const handleChangeLanguage=async (next:LanguageCode)=>{
+    setLanguage(next);
+    if(sessionUser) await supabase.from('user_profiles').update({preferred_language:next}).eq('id',sessionUser.id);
   };
 
-  const handleChangeLanguage = async (nextLang: LanguageCode) => {
-    setLanguage(nextLang);
-    if (clientToken) {
-      await authedRequest(clientToken, '/api/me/preferences', 'PATCH', {
-        preferredLanguage: nextLang,
-      });
-    }
+  const signOut=async()=>{await supabase.auth.signOut();setSessionUser(null);setDashboard(null);setAdminMode(false);navigateToView('home');};
+
+  const createAccount=async(payload:any)=>{
+    const {data,error}=await supabase.auth.signUp({
+      email:payload.email.trim().toLowerCase(),
+      password:payload.password,
+      options:{data:{full_name:payload.fullName,phone:payload.phone,country:payload.country,county:payload.county,home_address:payload.homeAddress,city:payload.city,state:payload.state,postal_code:payload.postalCode,account_type:payload.accountType,preferred_currency:payload.preferredCurrency,preferred_language:payload.preferredLanguage}}
+    });
+    if(error) return {ok:false,error:error.message};
+    setLanguage(payload.preferredLanguage);
+    if(!data.session || !data.user) return {ok:true,error:'Check your email to confirm your account, then sign in.'};
+    const {error:accountError}=await supabase.from('accounts').insert({user_id:data.user.id,account_type:payload.accountType,currency:payload.preferredCurrency,balance:0,is_simulated:true});
+    if(accountError) return {ok:false,error:'Your login was created, but the demo account could not be initialized: '+accountError.message};
+    await refreshUser(data.user);
+    navigateToView('user');
+    return {ok:true};
   };
 
-  const handleClientLogout = () => {
-    setClientToken(null);
-    setLiveUserPayload(null);
-    navigateToView('home');
+  const login=async({email,password}:{email:string;password:string})=>{
+    const {data,error}=await supabase.auth.signInWithPassword({email:email.trim().toLowerCase(),password});
+    if(error) return {ok:false,error:error.message};
+    if(data.user) { await refreshUser(data.user); navigateToView('user'); }
+    return {ok:true};
   };
 
-  const handleAdminLogout = () => {
-    setAdminToken(null);
-    setLiveAdminPayload(null);
-    navigateToView('home');
+  const loginAdmin=async({email,password}:{email:string;password:string})=>{
+    const {data,error}=await supabase.auth.signInWithPassword({email:email.trim().toLowerCase(),password});
+    if(error || !data.user) return {ok:false,error:error?.message||'Administrator sign-in failed.'};
+    const {data:role,error:roleError}=await supabase.from('user_roles').select('role').eq('user_id',data.user.id).eq('role','admin').maybeSingle();
+    if(roleError || !role) { await supabase.auth.signOut(); return {ok:false,error:'This account has not been granted administrator access.'}; }
+    const [{data:profiles},{data:txs}] = await Promise.all([
+      supabase.from('user_profiles').select('id,email,full_name,status,created_at').order('created_at',{ascending:false}),
+      supabase.from('transactions').select('id,user_id,reference,transaction_type,currency,amount,status,description,created_at').order('created_at',{ascending:false}).limit(100)
+    ]);
+    setAdminRows([{kind:'users',rows:profiles||[]},{kind:'transactions',rows:txs||[]}]);
+    setAdminMode(true); navigateToView('admin'); return {ok:true};
   };
 
-  if (viewMode === 'home') {
-    return (
-      <HomePage
-        t={t}
-        language={language}
-        onChangeLanguage={handleChangeLanguage}
-        darkMode={darkMode}
-        onToggleDarkMode={() => setDarkMode((d) => !d)}
-        ratesData={ratesData}
-        onOpenClientPortal={() => navigateToView('user')}
-        onOpenCreateAccount={() => navigateToView('register')}
-      />
-    );
-  }
+  const disabledDemoAction=async()=>({ok:false,error:'This action is disabled. The platform currently supports demo records only; no real money movement or payment processing is available.'});
 
-  if (viewMode === 'register') {
-    return (
-      <CreateAccountView
-        t={t}
-        language={language}
-        onChangeLanguage={handleChangeLanguage}
-        darkMode={darkMode}
-        onToggleDarkMode={() => setDarkMode((d) => !d)}
-        onBackHome={() => navigateToView('home')}
-        onOpenClientLogin={() => navigateToView('user')}
-        onSubmitCreateAccount={async (payload) => {
-          setLanguage(payload.preferredLanguage);
-          try {
-            const resp = await fetch('/api/accounts/register', {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify(payload),
-            });
-            const json = (await resp.json()) as {
-              error?: string;
-              token?: string;
-              dashboard?: UserDashboardPayload;
-            };
-            if (!resp.ok || !json.token || !json.dashboard) {
-              return { ok: false, error: json.error || 'Failed to create account.' };
-            }
-            setClientToken(json.token);
-            setLiveUserPayload(json.dashboard);
-            navigateToView('user');
-            return { ok: true };
-          } catch {
-            return { ok: false, error: 'Unable to reach registration desk.' };
-          }
-        }}
-      />
-    );
-  }
+  if(loading) return <div className="min-h-screen grid place-items-center bg-slate-950 text-white">Loading secure session…</div>;
 
-  if (viewMode === 'admin') {
-    if (!adminToken || !liveAdminPayload) {
-      return (
-        <AdminLoginView
-          t={t}
-          language={language}
-          onChangeLanguage={handleChangeLanguage}
-          darkMode={darkMode}
-          onToggleDarkMode={() => setDarkMode((d) => !d)}
-          onBackHome={() => navigateToView('home')}
-          onClaimAdmin={async (passcode) => {
-            try {
-              const resp = await fetch('/api/admin/claim', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ passcode }),
-              });
-              const json = (await resp.json()) as {
-                error?: string;
-                token?: string;
-                overview?: AdminDashboardPayload;
-              };
-              if (!resp.ok || !json.token || !json.overview) {
-                return { ok: false, error: json.error || 'Failed to claim administrator access.' };
-              }
-              setAdminToken(json.token);
-              setLiveAdminPayload(json.overview);
-              return { ok: true };
-            } catch {
-              return { ok: false, error: 'Unable to reach administrator service.' };
-            }
-          }}
-          onAdminLogin={async (passcode) => {
-            try {
-              const resp = await fetch('/api/admin/login', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ passcode }),
-              });
-              const json = (await resp.json()) as {
-                error?: string;
-                token?: string;
-                overview?: AdminDashboardPayload;
-              };
-              if (!resp.ok || !json.token || !json.overview) {
-                return { ok: false, error: json.error || 'Invalid administrator passcode.' };
-              }
-              setAdminToken(json.token);
-              setLiveAdminPayload(json.overview);
-              return { ok: true };
-            } catch {
-              return { ok: false, error: 'Unable to reach administrator service.' };
-            }
-          }}
-        />
-      );
-    }
+  if(viewMode==='home') return <HomePage t={t} language={language} onChangeLanguage={handleChangeLanguage} darkMode={darkMode} onToggleDarkMode={()=>setDarkMode(v=>!v)} ratesData={ratesData} onOpenClientPortal={()=>navigateToView('user')} onOpenCreateAccount={()=>navigateToView('register')}/>;
 
-    return (
-      <AdminDashboard
-        t={t}
-        data={liveAdminPayload}
-        language={language}
-        onChangeLanguage={handleChangeLanguage}
-        darkMode={darkMode}
-        onToggleDarkMode={() => setDarkMode((d) => !d)}
-        onLogout={handleAdminLogout}
-        onSwitchToUserDashboard={() => navigateToView('user')}
-        onCreateUser={async (payload) =>
-          authedRequest(adminToken, '/api/admin/users', 'POST', payload)
-        }
-        onUpdateStatus={async (userId, status: UserStatus) => {
-          await authedRequest(adminToken, `/api/admin/users/${userId}/status`, 'PATCH', {
-            status,
-          });
-        }}
-        onAdjustBalance={async (payload) =>
-          authedRequest(adminToken, `/api/admin/users/${payload.userId}/balance`, 'POST', payload)
-        }
-        onUpdateComplianceFlags={async (userId, flags) => {
-          await authedRequest(
-            adminToken,
-            `/api/admin/users/${userId}/compliance-flags`,
-            'PATCH',
-            flags
-          );
-        }}
-        onChargeCompliance={async (payload) =>
-          authedRequest(adminToken, '/api/admin/compliance-charges', 'POST', payload)
-        }
-        onConfirmCompliancePayment={async (codeId, decision) =>
-          authedRequest(adminToken, `/api/admin/compliance-codes/${codeId}/payment`, 'PATCH', {
-            decision,
-          })
-        }
-        onProcessLoan={async (loanId, decision) => {
-          await authedRequest(adminToken, `/api/admin/loans/${loanId}`, 'PATCH', { decision });
-        }}
-        onProcessTransaction={async (txId, decision) =>
-          authedRequest(adminToken, `/api/admin/transactions/${txId}`, 'PATCH', {
-            decision,
-          })
-        }
-        onReplySupport={async (ticketId, reply) => {
-          await authedRequest(adminToken, `/api/admin/support/${ticketId}/reply`, 'POST', {
-            reply,
-          });
-        }}
-        onSendAdminMessage={async (payload) =>
-          authedRequest(adminToken, '/api/admin/messages', 'POST', payload)
-        }
-      />
-    );
-  }
+  if(viewMode==='register') return <CreateAccountView t={t} language={language} onChangeLanguage={handleChangeLanguage} darkMode={darkMode} onToggleDarkMode={()=>setDarkMode(v=>!v)} onBackHome={()=>navigateToView('home')} onOpenClientLogin={()=>navigateToView('user')} onSubmitCreateAccount={createAccount}/>;
 
-  // Client Portal Gate: Registered users only
-  if (!clientToken || !liveUserPayload) {
-    return (
-      <ClientLoginView
-        t={t}
-        language={language}
-        onChangeLanguage={handleChangeLanguage}
-        darkMode={darkMode}
-        onToggleDarkMode={() => setDarkMode((d) => !d)}
-        onBackHome={() => navigateToView('home')}
-        onOpenCreateAccount={() => navigateToView('register')}
-        onLoginSubmit={async ({ email, password }) => {
-          try {
-            const resp = await fetch('/api/auth/login', {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ email, password }),
-            });
-            const json = (await resp.json()) as {
-              error?: string;
-              token?: string;
-              dashboard?: UserDashboardPayload;
-            };
-            if (!resp.ok || !json.token || !json.dashboard) {
-              return { ok: false, error: json.error || 'Invalid email address or password.' };
-            }
-            setClientToken(json.token);
-            setLiveUserPayload(json.dashboard);
-            if (json.dashboard.user.preferredLanguage) {
-              setLanguage(json.dashboard.user.preferredLanguage as LanguageCode);
-            }
-            return { ok: true };
-          } catch {
-            return { ok: false, error: 'Unable to reach sign-in server.' };
-          }
-        }}
-      />
-    );
-  }
+  if(viewMode==='admin' && !adminMode) return <ClientLoginView t={t} language={language} onChangeLanguage={handleChangeLanguage} darkMode={darkMode} onToggleDarkMode={()=>setDarkMode(v=>!v)} onBackHome={()=>navigateToView('home')} onOpenCreateAccount={()=>navigateToView('register')} onLoginSubmit={loginAdmin}/>;
 
-  return (
-    <UserDashboard
-      t={t}
-      data={liveUserPayload}
-      ratesData={ratesData}
-      language={language}
-      onChangeLanguage={handleChangeLanguage}
-      darkMode={darkMode}
-      onToggleDarkMode={() => setDarkMode((d) => !d)}
-      onLogout={handleClientLogout}
-      onSwitchCurrency={async (targetCurrency) =>
-        authedRequest(clientToken, '/api/me/switch-currency', 'POST', { targetCurrency })
-      }
-      onVerifyClearanceCode={async (codeType, codeValue) =>
-        authedRequest(clientToken, '/api/transfers/verify-clearance', 'POST', {
-          codeType,
-          codeValue,
-        })
-      }
-      onWireTransfer={async (payload) =>
-        authedRequest(clientToken, '/api/transfers/wire', 'POST', payload)
-      }
-      onInternalTransfer={async (payload) =>
-        authedRequest(clientToken, '/api/transfers/internal', 'POST', payload)
-      }
-      onRequestDepositOrWithdraw={async (payload) =>
-        authedRequest(clientToken, '/api/transactions/request', 'POST', payload)
-      }
-      onPayBill={async (payload) => authedRequest(clientToken, '/api/bills', 'POST', payload)}
-      onApplyLoan={async (payload) => authedRequest(clientToken, '/api/loans', 'POST', payload)}
-      onInvest={async (payload) =>
-        authedRequest(clientToken, '/api/investments', 'POST', payload)
-      }
-      onRedeemInvestment={async (investmentId) =>
-        authedRequest(clientToken, `/api/investments/${investmentId}/redeem`, 'POST', {})
-      }
-      onToggleCardFreeze={async (cardId) => {
-        await authedRequest(clientToken, `/api/cards/${cardId}/toggle`, 'POST', {});
-      }}
-      onSubmitCompliancePayment={async (codeId, paymentReference) =>
-        authedRequest(clientToken, `/api/compliance-codes/${codeId}/submit-payment`, 'POST', {
-          paymentReference,
-        })
-      }
-      onSendSupport={async (subject, message) =>
-        authedRequest(clientToken, '/api/support', 'POST', { subject, message })
-      }
-      onUpdateProfile={async (payload) => {
-        if (payload.preferredLanguage) {
-          setLanguage(payload.preferredLanguage);
-        }
-        return authedRequest(clientToken, '/api/me/profile', 'PATCH', payload);
-      }}
-    />
-  );
+  if(viewMode==='admin' && adminMode) return <AdminPortal email={sessionUser?.email||''} rows={adminRows} onLogout={signOut}/>;
+
+  if(!sessionUser || !dashboard) return <ClientLoginView t={t} language={language} onChangeLanguage={handleChangeLanguage} darkMode={darkMode} onToggleDarkMode={()=>setDarkMode(v=>!v)} onBackHome={()=>navigateToView('home')} onOpenCreateAccount={()=>navigateToView('register')} onLoginSubmit={login}/>;
+
+  return <UserDashboard t={t} data={dashboard} ratesData={ratesData} language={language} onChangeLanguage={handleChangeLanguage} darkMode={darkMode} onToggleDarkMode={()=>setDarkMode(v=>!v)} onLogout={signOut}
+    onSwitchCurrency={async(currency)=>{const {error}=await supabase.from('user_profiles').update({preferred_currency:currency}).eq('id',sessionUser.id);if(!error) await refreshUser(sessionUser);return {ok:!error,error:error?.message};}}
+    onVerifyClearanceCode={disabledDemoAction} onWireTransfer={disabledDemoAction} onInternalTransfer={disabledDemoAction} onRequestDepositOrWithdraw={disabledDemoAction} onPayBill={disabledDemoAction}
+    onApplyLoan={async(payload)=>{const {error}=await supabase.from('loans').insert({user_id:sessionUser.id,amount:payload.amount,currency:payload.currency,term_months:payload.termMonths,purpose:payload.purpose,is_simulated:true});if(!error)await refreshUser(sessionUser);return {ok:!error,error:error?.message};}}
+    onInvest={async(payload)=>{const {error}=await supabase.from('investments').insert({user_id:sessionUser.id,plan_name:payload.planName,asset_class:payload.assetClass,currency:payload.currency,amount_invested:payload.amount,apy_percent:payload.apyPercent,is_simulated:true});if(!error)await refreshUser(sessionUser);return {ok:!error,error:error?.message};}}
+    onRedeemInvestment={disabledDemoAction} onToggleCardFreeze={async()=>{}} onSubmitCompliancePayment={disabledDemoAction}
+    onSendSupport={async(subject,message)=>{const {error}=await supabase.from('support_messages').insert({user_id:sessionUser.id,subject,message,sender_role:'user'});if(!error)await refreshUser(sessionUser);return {ok:!error,error:error?.message};}}
+    onUpdateProfile={async(payload)=>{const {error}=await supabase.from('user_profiles').update({full_name:payload.fullName,phone:payload.phone,country:payload.country,county:payload.county,home_address:payload.homeAddress,city:payload.city,state:payload.state,postal_code:payload.postalCode,occupation:payload.occupation,account_type:payload.accountType,preferred_currency:payload.preferredCurrency,preferred_language:payload.preferredLanguage,profile_image:payload.profileImage}).eq('id',sessionUser.id);if(!error)await refreshUser(sessionUser);return {ok:!error,error:error?.message};}}
+  />;
 }
