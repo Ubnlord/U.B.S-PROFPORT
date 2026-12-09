@@ -30,7 +30,11 @@ export default function App() {
   };
 
   const refreshUser = async (user:any) => {
-    const result = await loadUserDashboard(user.id);
+    let result = await loadUserDashboard(user.id);
+    if (!result.accounts.length) {
+      await supabase.from('accounts').insert({ user_id: user.id, account_type: result.profile?.account_type || 'Private Checking', currency: result.profile?.preferred_currency || 'USD', balance: 0, is_simulated: true });
+      result = await loadUserDashboard(user.id);
+    }
     setDashboard(toLegacyDashboard(result));
     const pref = result.profile?.preferred_language;
     if (pref) setLanguage(pref as LanguageCode);
