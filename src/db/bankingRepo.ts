@@ -1018,68 +1018,6 @@ export async function createSupportTicket(userId: number, subject: string, messa
 
 const ADMIN_PASSCODE_SETTING_KEY = 'admin_passcode_hash';
 
-export async function getAdminAuthStatus() {
-  try {
-    if (process.env.ADMIN_PASSCODE?.trim()) {
-      return { envConfigured: true, requiresClaim: false };
-    }
-    const [existing] = await db
-      .select({ key: appSettings.key })
-      .from(appSettings)
-      .where(eq(appSettings.key, ADMIN_PASSCODE_SETTING_KEY))
-      .limit(1);
-    return { envConfigured: false, requiresClaim: !existing };
-  } catch (error) {
-    console.error('Database error in getAdminAuthStatus:', error);
-    throw new Error('Failed to inspect admin auth state.', { cause: error });
-  }
-}
-
-export async function claimAdminPasscode(passcode: string) {
-  try {
-    if (process.env.ADMIN_PASSCODE?.trim()) {
-      return {
-        ok: false as const,
-        status: 409 as const,
-        error: 'Admin passcode is managed via server environment configuration.',
-      };
-    }
-
-    const clean = passcode.trim();
-    if (clean.length < 8 || clean.length > 128) {
-      return {
-        ok: false as const,
-        status: 400 as const,
-        error: 'Admin passcode must be between 8 and 128 characters.',
-      };
-    }
-
-    const hashed = hashPassword(clean);
-    const inserted = await db
-      .insert(appSettings)
-      .values({
-        key: ADMIN_PASSCODE_SETTING_KEY,
-        value: hashed,
-        updatedAt: new Date(),
-      })
-      .onConflictDoNothing({ target: appSettings.key })
-      .returning();
-
-    if (inserted.length === 0) {
-      return {
-        ok: false as const,
-        status: 409 as const,
-        error: 'An administrator passcode has already been claimed.',
-      };
-    }
-
-    return { ok: true as const };
-  } catch (error) {
-    console.error('Database error in claimAdminPasscode:', error);
-    throw new Error('Failed to claim admin passcode.', { cause: error });
-  }
-}
-
 export async function verifyAdminLogin(passcode: string) {
   try {
     const envPasscode = process.env.ADMIN_PASSCODE?.trim();
