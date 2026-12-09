@@ -1,0 +1,6 @@
+{
+  "name": "UBS-PROFORT",
+  "description": "UBS-PROFORT International Multi-Currency Private Banking Platform with USD, EUR, JPY, and KRW accounts, virtual cards, transfers, loans, investments, 8-language translator, and admin console.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
