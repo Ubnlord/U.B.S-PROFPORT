@@ -151,6 +151,7 @@ export default function App() {
         ({ data, error } = await supabase.auth.signInWithPassword({ email: email.trim().toLowerCase(), password }));
         if (error) return { ok: false, error: 'Account migration was accepted, but sign-in could not be completed. Use password recovery or try again.' };
       }
+      if (!data.user) return { ok: false, error: 'Supabase did not return an authenticated customer.' };
       setUser(data.user);
       try {
         const metadata = data.user.user_metadata ?? {};
