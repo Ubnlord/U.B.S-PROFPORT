@@ -107,7 +107,15 @@ export default function App() {
       try {
         const { data, error } = await supabase.auth.signUp({
           email: payload.email.trim().toLowerCase(), password: payload.password,
-          options: { data: { full_name: payload.fullName.trim() } },
+          options: { data: {
+            full_name: payload.fullName.trim(), phone: payload.phone.trim(),
+            county: payload.county.trim(), country: payload.country || null,
+            home_address: payload.homeAddress.trim(), city: payload.city.trim(),
+            state: payload.state.trim(), postal_code: payload.postalCode || null,
+            date_of_birth: payload.dateOfBirth || null, occupation: payload.occupation || null,
+            account_type: payload.accountType, preferred_currency: payload.preferredCurrency,
+            preferred_language: payload.preferredLanguage,
+          } },
         });
         if (error) return { ok: false, error: error.message };
         if (data.session && data.user) {
@@ -124,14 +132,23 @@ export default function App() {
       }
     }} />;
   if (!supabase) return <main className="min-h-screen bg-slate-950 p-8 text-white"><h1 className="text-xl font-semibold">Customer sign in</h1><p className="mt-3 text-amber-300">{configError}</p><button className="mt-6 underline" onClick={() => navigateToView('home')}>Back to website</button></main>;
-  if (!user) return <ClientLoginView t={t} language={language} onChangeLanguage={setLanguage}
+  if (!user) return <ClientLoginView t={t} language={language} message={authMessage} onChangeLanguage={setLanguage}
     darkMode={darkMode} onToggleDarkMode={() => setDarkMode(v => !v)}
     onBackHome={() => navigateToView('home')} onOpenCreateAccount={() => navigateToView('register')}
     onLoginSubmit={async ({ email, password }) => {
       const { data, error } = await supabase.auth.signInWithPassword({ email: email.trim().toLowerCase(), password });
       if (error) return { ok: false, error: error.message };
       setUser(data.user);
-      try { await loadProfile(data.user); }
+      try {
+        const metadata = data.user.user_metadata ?? {};
+        await saveProfile(data.user, {
+          fullName: metadata.full_name, phone: metadata.phone, county: metadata.county,
+          country: metadata.country, homeAddress: metadata.home_address, city: metadata.city,
+          state: metadata.state, postalCode: metadata.postal_code, dateOfBirth: metadata.date_of_birth,
+          occupation: metadata.occupation, accountType: metadata.account_type,
+          preferredCurrency: metadata.preferred_currency, preferredLanguage: metadata.preferred_language,
+        });
+      }
       catch (e) { return { ok: false, error: e instanceof Error ? e.message : 'Could not load customer profile.' }; }
       setAuthMessage('');
       return { ok: true };
