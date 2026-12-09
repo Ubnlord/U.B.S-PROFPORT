@@ -62,7 +62,6 @@ export const CreateAccountView: React.FC<CreateAccountViewProps> = ({
 
   const [submitting, setSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
-  const [successMsg, setSuccessMsg] = useState<string | null>(null);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -80,7 +79,6 @@ export const CreateAccountView: React.FC<CreateAccountViewProps> = ({
     }
     setSubmitting(true);
     setErrorMsg(null);
-    setSuccessMsg(null);
     const res = await onSubmitCreateAccount({
       fullName,
       phone,
@@ -101,8 +99,6 @@ export const CreateAccountView: React.FC<CreateAccountViewProps> = ({
     setSubmitting(false);
     if (!res.ok) {
       setErrorMsg(res.error || 'Could not create account. Please review your details.');
-    } else if (res.error) {
-      setSuccessMsg(res.error);
     }
   };
 
@@ -185,8 +181,6 @@ export const CreateAccountView: React.FC<CreateAccountViewProps> = ({
                 {errorMsg}
               </div>
             )}
-
-            {successMsg && <div role="status" className="mt-5 rounded-xl border border-emerald-300 dark:border-emerald-800 bg-emerald-50 dark:bg-emerald-950/40 px-4 py-3 text-sm text-emerald-800 dark:text-emerald-200">{successMsg}</div>}
 
             <form className="mt-6 space-y-6" onSubmit={handleSubmit}>
               {/* Personal & Contact Identity */}
