@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   build:
@@ -18,18 +18,9 @@ jobs:
         uses: oven-sh/setup-bun@v2
         with:
           bun-version: latest
-      - name: Install dependencies and refresh lockfile
-        run: bun install
+      - name: Install dependencies from the committed lockfile
+        run: bun install --frozen-lockfile
       - name: Type-check
         run: bun run lint
       - name: Production build
         run: bun run build
-      - name: Commit regenerated Bun lockfile
-        run: |
-          if ! git diff --quiet -- bun.lock; then
-            git config user.name "github-actions[bot]"
-            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-            git add bun.lock
-            git commit -m "Regenerate Bun dependency lockfile"
-            git push origin HEAD:main
-          fi
