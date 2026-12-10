@@ -99,7 +99,8 @@ export default function App() {
   if (viewMode === 'home') return <HomePage t={t} language={language} onChangeLanguage={setLanguage}
     darkMode={darkMode} onToggleDarkMode={() => setDarkMode(v => !v)} ratesData={ratesData}
     onOpenClientPortal={() => { setAuthMessage(''); navigateToView('user'); }}
-    onOpenCreateAccount={() => navigateToView('register')} />;
+    onOpenCreateAccount={() => navigateToView('register')}
+    onOpenAdminConsole={() => navigateToView('admin')} />;
   if (viewMode === 'register') return <CreateAccountView t={t} language={language}
     onChangeLanguage={setLanguage} darkMode={darkMode} onToggleDarkMode={() => setDarkMode(v => !v)}
     onBackHome={() => navigateToView('home')} onOpenClientLogin={() => navigateToView('user')}
