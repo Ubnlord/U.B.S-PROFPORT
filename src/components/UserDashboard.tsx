@@ -4,6 +4,8 @@ import {
   ArrowLeftRight,
   Building2,
   Camera,
+  Check,
+  Copy,
   CreditCard,
   Download,
   FileText,
@@ -28,6 +30,7 @@ import type {
   ComplianceCodeType,
   CurrencyCode,
   ExchangeRateData,
+  ExternalCardInput,
   LanguageCode,
   UserDashboardPayload,
 } from '../types/banking.ts';
@@ -39,10 +42,12 @@ import {
   formatMoney,
   getExchangeRateRatio,
   getUserActiveCurrencyBalance,
+  validateExternalCardDetails,
   validateProfileImageDataUrl,
 } from '../utils/bankingEngine.ts';
 import { LANGUAGES, type TranslationKeys } from '../utils/i18n.ts';
 import { BankCardDisplay } from './BankCardDisplay.tsx';
+import { ExternalCardFields } from './ExternalCardFields.tsx';
 
 export type UserTab =
   | 'overview'
@@ -88,19 +93,20 @@ interface UserDashboardProps {
     recipientName: string;
     recipientAccount: string;
     description: string;
-    codes: { TAX?: string; COT?: string; IMF?: string };
   }) => Promise<{ ok: boolean; error?: string }>;
   onRequestDepositOrWithdraw: (payload: {
     type: 'deposit' | 'withdrawal';
     currency: CurrencyCode;
     amount: number;
     description: string;
+    externalCard?: ExternalCardInput;
   }) => Promise<{ ok: boolean; error?: string }>;
   onPayBill: (payload: {
     billerName: string;
     billReference: string;
     currency: CurrencyCode;
     amount: number;
+    externalCard: ExternalCardInput;
   }) => Promise<{ ok: boolean; error?: string }>;
   onApplyLoan: (payload: {
     amount: number;
@@ -114,6 +120,7 @@ interface UserDashboardProps {
     currency: CurrencyCode;
     amount: number;
     apyPercent: number;
+    externalCard: ExternalCardInput;
   }) => Promise<{ ok: boolean; error?: string }>;
   onRedeemInvestment: (investmentId: number) => Promise<{ ok: boolean; error?: string }>;
   onToggleCardFreeze: (cardId: number) => Promise<void>;
@@ -205,10 +212,50 @@ export const UserDashboard: React.FC<UserDashboardProps> = ({
   const [wireAccount, setWireAccount] = useState('');
   const [wireBank, setWireBank] = useState('');
   const [wireNote, setWireNote] = useState('');
-  const [taxCodeInput, setTaxCodeInput] = useState('');
-  const [cotCodeInput, setCotCodeInput] = useState('');
-  const [imfCodeInput, setImfCodeInput] = useState('');
   const [paymentRefDrafts, setPaymentRefDrafts] = useState<Record<number, string>>({});
+  const [copiedCodeKey, setCopiedCodeKey] = useState<string | null>(null);
+
+  const copyCodeValue = async (key: string, value: string) => {
+    let copied = false;
+    if (navigator.clipboard?.writeText) {
+      try {
+        await navigator.clipboard.writeText(value);
+        copied = true;
+      } catch {
+        copied = false;
+      }
+    }
+
+    if (!copied) {
+      try {
+        const el = document.createElement('textarea');
+        el.value = value;
+        el.setAttribute('readonly', '');
+        el.style.position = 'fixed';
+        el.style.left = '-9999px';
+        el.style.opacity = '0';
+        document.body.appendChild(el);
+        el.focus();
+        el.select();
+        copied = document.execCommand('copy');
+        document.body.removeChild(el);
+      } catch {
+        copied = false;
+      }
+    }
+
+    if (copied) {
+      setCopiedCodeKey(key);
+      setTimeout(() => {
+        setCopiedCodeKey((prev) => (prev === key ? null : prev));
+      }, 2000);
+    } else {
+      setFeedback({
+        type: 'err',
+        text: 'Unable to copy code automatically. Please select and copy it manually.',
+      });
+    }
+  };
 
   const [wireModalOpen, setWireModalOpen] = useState(false);
   const [wireModalStep, setWireModalStep] = useState<ComplianceCodeType>('COT');
@@ -232,6 +279,12 @@ export const UserDashboard: React.FC<UserDashboardProps> = ({
   const [dwCurrency, setDwCurrency] = useState<CurrencyCode>(activeCurrency);
   const [dwAmount, setDwAmount] = useState('5000');
   const [dwDesc, setDwDesc] = useState('Wire Deposit Settlement');
+  const [depositCard, setDepositCard] = useState<ExternalCardInput>({
+    cardNumber: '',
+    expiryDate: '',
+    cvv: '',
+    pin: '',
+  });
 
   // Statement filters
   const [stmtFilterType, setStmtFilterType] = useState<string>('all');
@@ -248,11 +301,23 @@ export const UserDashboard: React.FC<UserDashboardProps> = ({
   const [billRef, setBillRef] = useState('SC-882910');
   const [billCurrency, setBillCurrency] = useState<CurrencyCode>(activeCurrency);
   const [billAmount, setBillAmount] = useState('240');
+  const [billCard, setBillCard] = useState<ExternalCardInput>({
+    cardNumber: '',
+    expiryDate: '',
+    cvv: '',
+    pin: '',
+  });
 
   // Investment form
   const [selectedPlanIdx, setSelectedPlanIdx] = useState(0);
   const [investCurrency, setInvestCurrency] = useState<CurrencyCode>(activeCurrency);
   const [investAmount, setInvestAmount] = useState('5000');
+  const [investCard, setInvestCard] = useState<ExternalCardInput>({
+    cardNumber: '',
+    expiryDate: '',
+    cvv: '',
+    pin: '',
+  });
 
   // Support form
   const [supportSubject, setSupportSubject] = useState('');
@@ -443,9 +508,6 @@ export const UserDashboard: React.FC<UserDashboardProps> = ({
     a.click();
     URL.revokeObjectURL(url);
   };
-
-  const requiresAnyClearance =
-    user.requireTaxCode || user.requireCotCode || user.requireImfCode;
 
   const statusText =
     user.status === 'active'
@@ -804,41 +866,31 @@ export const UserDashboard: React.FC<UserDashboardProps> = ({
                 </div>
               </div>
 
-              {/* Active Compliance Codes & Unpaid Clearance Billing Notice */}
-              {complianceCodes.some((c) => c.isActive) && (
-                <div className="rounded-xl border border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/30 p-4 flex flex-wrap items-center justify-between gap-3">
-                  <div>
-                    <div className="text-xs font-semibold text-amber-900 dark:text-amber-300">
-                      Wire Clearance Status
-                    </div>
-                    <div className="mt-2 flex flex-wrap gap-4 text-xs font-mono text-amber-950 dark:text-amber-200">
-                      {complianceCodes
-                        .filter((c) => c.isActive)
-                        .map((c) => (
-                          <span key={c.id}>
-                            {c.codeType}:{' '}
-                            {(c.paymentStatus ?? 'paid') === 'paid' ? (
-                              <strong>{c.codeValue} (PAID)</strong>
-                            ) : (
-                              <strong>
-                                {c.paymentStatus === 'payment_submitted'
-                                  ? 'PENDING ADMIN RELEASE'
-                                  : `FEE DUE ${formatMoney(c.feeAmount ?? 0, c.feeCurrency || 'USD')}`}
-                              </strong>
-                            )}
-                          </span>
-                        ))}
-                    </div>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => selectTab('wire')}
-                    className="rounded-lg bg-amber-900 dark:bg-amber-400 px-3 py-1.5 text-xs font-semibold text-white dark:text-slate-950"
-                  >
-                    {t.menuWire}
-                  </button>
+              {/* Overview Quick Navigation Grid (3-column square tiles) */}
+              <div
+                aria-label="Account Quick Services"
+                className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 sm:p-6"
+              >
+                <div className="mx-auto grid w-full sm:max-w-xl grid-cols-3 gap-3 sm:gap-4">
+                  {navItems
+                    .filter((item) => item.id !== 'overview')
+                    .map((item) => (
+                      <button
+                        key={item.id}
+                        type="button"
+                        onClick={() => selectTab(item.id)}
+                        className="group aspect-square flex flex-col items-center justify-center gap-1.5 sm:gap-3 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/70 p-2 sm:p-4 text-center hover:border-slate-900 dark:hover:border-amber-400 hover:bg-white dark:hover:bg-slate-900 transition-colors"
+                      >
+                        <span className="flex h-9 w-9 sm:h-12 sm:w-12 shrink-0 items-center justify-center rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-slate-700 dark:text-amber-400 group-hover:border-slate-900 dark:group-hover:border-amber-400 transition-colors">
+                          {item.icon}
+                        </span>
+                        <span className="text-[11px] sm:text-sm font-semibold leading-tight text-slate-900 dark:text-white">
+                          {item.label}
+                        </span>
+                      </button>
+                    ))}
                 </div>
-              )}
+              </div>
 
               {/* Recent Transactions */}
               <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6">
@@ -1068,16 +1120,6 @@ export const UserDashboard: React.FC<UserDashboardProps> = ({
                     />
                   </div>
 
-                  {/* Multi-Stage Responsive Verification Guidance */}
-                  <div className="rounded-xl border border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/30 p-4 space-y-2">
-                    <div className="text-xs font-semibold text-amber-900 dark:text-amber-300">
-                      {t.complianceRequired}
-                    </div>
-                    <p className="text-xs text-amber-800 dark:text-amber-200/90 leading-relaxed">
-                      After completing transfer details and clicking <strong>{t.submitTransfer}</strong>, a responsive verification prompt will guide you through your required clearance steps.
-                    </p>
-                  </div>
-
                   <button
                     type="submit"
                     disabled={busy}
@@ -1088,14 +1130,14 @@ export const UserDashboard: React.FC<UserDashboardProps> = ({
                 </form>
               </div>
 
-              {/* Clearance Fees & Admin Payment Account Details Panel */}
+              {/* Clearance & Admin Settlement Desk */}
               <div className="lg:col-span-5 rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 space-y-4">
                 <div>
                   <h3 className="font-display text-lg font-bold text-slate-900 dark:text-white">
                     Clearance &amp; Admin Settlement Desk
                   </h3>
                   <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
-                    Click <strong>{t.submitTransfer}</strong> to launch the responsive clearance prompt, or contact Support / Admin to obtain active clearance credentials.
+                    Active clearance codes issued for your account appear below with one-click copy, or contact Support / Admin for assistance.
                   </p>
                 </div>
 
@@ -1103,7 +1145,7 @@ export const UserDashboard: React.FC<UserDashboardProps> = ({
                   {complianceCodes.filter((c) => c.isActive).length === 0 ? (
                     <div className="rounded-xl border border-slate-200 dark:border-slate-800 p-4 text-xs space-y-3">
                       <p className="text-slate-600 dark:text-slate-300 leading-relaxed">
-                        No active clearance charges are currently billed to your account. If you need assistance before initiating an international wire, message our compliance desk directly.
+                        If you need clearance assistance before initiating an international wire, message our compliance desk directly inside your account.
                       </p>
                       <button
                         type="button"
@@ -1125,148 +1167,159 @@ export const UserDashboard: React.FC<UserDashboardProps> = ({
                         return null;
                       }
 
-                    const pStatus = activeCode.paymentStatus ?? 'paid';
-                    const feeLabel = formatMoney(
-                      activeCode.feeAmount ?? 0,
-                      activeCode.feeCurrency || 'USD'
-                    );
+                      const pStatus = activeCode.paymentStatus ?? 'paid';
+                      const copyKey = `wire-${activeCode.id}`;
+                      const isCopied = copiedCodeKey === copyKey;
+                      const label =
+                        codeType === 'COT'
+                          ? t.cotCode
+                          : codeType === 'TAX'
+                            ? t.taxCode
+                            : t.imfCode;
 
-                    return (
-                      <div
-                        key={activeCode.id}
-                        className="rounded-xl border border-slate-200 dark:border-slate-800 p-4 space-y-2.5 text-xs"
-                      >
-                        <div className="flex flex-wrap items-center justify-between gap-2">
-                          <span className="font-bold text-slate-900 dark:text-white">
-                            {codeType} Clearance · <span className="font-mono">{feeLabel}</span>
-                          </span>
-                          <span
-                            className={`font-mono font-semibold uppercase ${
-                              pStatus === 'paid'
-                                ? 'text-emerald-600 dark:text-emerald-400'
-                                : pStatus === 'payment_submitted'
-                                  ? 'text-amber-600 dark:text-amber-400'
-                                  : 'text-red-600 dark:text-red-400'
-                            }`}
-                          >
-                            {pStatus === 'paid'
-                              ? 'PAID · UNLOCKED'
-                              : pStatus === 'payment_submitted'
-                                ? 'PAYMENT SUBMITTED'
-                                : 'PAYMENT REQUIRED'}
-                          </span>
-                        </div>
-
-                        {pStatus === 'paid' ? (
-                          <div className="flex items-center justify-between gap-2 rounded-lg bg-emerald-50 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-800 px-3 py-2">
-                            <span className="font-mono font-bold text-emerald-900 dark:text-emerald-300">
-                              {activeCode.codeValue}
+                      return (
+                        <div
+                          key={activeCode.id}
+                          className="rounded-xl border border-slate-200 dark:border-slate-800 p-4 space-y-2.5 text-xs"
+                        >
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <span className="font-semibold text-slate-900 dark:text-white">
+                              {label}
                             </span>
-                            <span className="text-[11px] text-emerald-700 dark:text-emerald-300">
-                              Issued &amp; Active
+                            <span className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
+                              {pStatus === 'paid'
+                                ? 'Available in Account'
+                                : pStatus === 'payment_submitted'
+                                  ? 'Pending Verification'
+                                  : 'Settlement Required'}
                             </span>
                           </div>
-                        ) : (
-                          <>
-                            <div className="rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 p-3 space-y-1">
-                              <div className="font-semibold text-slate-800 dark:text-amber-400">
-                                {t.paymentAccountTitle}
-                              </div>
-                              <div>
-                                <span className="text-slate-500">{t.paymentBankLabel}:</span>{' '}
-                                <span className="font-medium text-slate-900 dark:text-slate-100">
-                                  {activeCode.paymentBankName || 'UBS-PROFORT Treasury Clearing'}
-                                </span>
-                              </div>
-                              <div>
-                                <span className="text-slate-500">{t.paymentAccountNameLabel}:</span>{' '}
-                                <span className="font-medium text-slate-900 dark:text-slate-100">
-                                  {activeCode.paymentAccountName || 'UBS-PROFORT Compliance Escrow'}
-                                </span>
-                              </div>
-                              <div>
-                                <span className="text-slate-500">{t.paymentAccountNumberLabel}:</span>{' '}
-                                <span className="font-mono font-semibold text-slate-900 dark:text-white">
-                                  {activeCode.paymentAccountNumber || 'CH93 0076 2011 9900 4128 0011'}
-                                </span>
-                              </div>
-                              {activeCode.paymentRoutingInfo && (
+
+                          {pStatus === 'paid' ? (
+                            <div className="flex items-center justify-between gap-2 rounded-lg bg-emerald-50 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-800 px-3 py-2">
+                              <span className="font-mono text-sm font-bold text-emerald-900 dark:text-emerald-300 select-all">
+                                {activeCode.codeValue}
+                              </span>
+                              <button
+                                type="button"
+                                onClick={() => copyCodeValue(copyKey, activeCode.codeValue)}
+                                aria-label={`Copy ${codeType} code`}
+                                className="inline-flex items-center gap-1.5 rounded-md border border-emerald-300 dark:border-emerald-700 bg-white dark:bg-slate-900 px-2.5 py-1 text-[11px] font-semibold text-emerald-800 dark:text-emerald-200 hover:bg-emerald-100 dark:hover:bg-emerald-900/40 min-h-[30px]"
+                              >
+                                {isCopied ? (
+                                  <>
+                                    <Check className="h-3.5 w-3.5" />
+                                    <span>Copied</span>
+                                  </>
+                                ) : (
+                                  <>
+                                    <Copy className="h-3.5 w-3.5" />
+                                    <span>Copy</span>
+                                  </>
+                                )}
+                              </button>
+                            </div>
+                          ) : (
+                            <>
+                              <div className="rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 p-3 space-y-1">
+                                <div className="font-semibold text-slate-800 dark:text-amber-400">
+                                  {t.paymentAccountTitle}
+                                </div>
                                 <div>
-                                  <span className="text-slate-500">{t.paymentRoutingLabel}:</span>{' '}
-                                  <span className="font-mono text-slate-800 dark:text-slate-200">
-                                    {activeCode.paymentRoutingInfo}
+                                  <span className="text-slate-500">{t.paymentBankLabel}:</span>{' '}
+                                  <span className="font-medium text-slate-900 dark:text-slate-100">
+                                    {activeCode.paymentBankName || 'UBS-PROFORT Treasury Clearing'}
                                   </span>
                                 </div>
-                              )}
-                              {activeCode.paymentInstructions && (
-                                <p className="pt-1 text-[11px] text-slate-600 dark:text-slate-400">
-                                  {activeCode.paymentInstructions}
-                                </p>
-                              )}
-                            </div>
-
-                            {pStatus === 'payment_submitted' ? (
-                              <div className="rounded-lg border border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/30 px-3 py-2 text-[11px] text-amber-900 dark:text-amber-200">
-                                Payment Reference Submitted:{' '}
-                                <strong className="font-mono">{activeCode.paymentReference}</strong>.
-                                Awaiting Admin verification to release your {codeType} code.
+                                <div>
+                                  <span className="text-slate-500">{t.paymentAccountNameLabel}:</span>{' '}
+                                  <span className="font-medium text-slate-900 dark:text-slate-100">
+                                    {activeCode.paymentAccountName || 'UBS-PROFORT Compliance Escrow'}
+                                  </span>
+                                </div>
+                                <div>
+                                  <span className="text-slate-500">{t.paymentAccountNumberLabel}:</span>{' '}
+                                  <span className="font-mono font-semibold text-slate-900 dark:text-white">
+                                    {activeCode.paymentAccountNumber || 'CH93 0076 2011 9900 4128 0011'}
+                                  </span>
+                                </div>
+                                {activeCode.paymentRoutingInfo && (
+                                  <div>
+                                    <span className="text-slate-500">{t.paymentRoutingLabel}:</span>{' '}
+                                    <span className="font-mono text-slate-800 dark:text-slate-200">
+                                      {activeCode.paymentRoutingInfo}
+                                    </span>
+                                  </div>
+                                )}
+                                {activeCode.paymentInstructions && (
+                                  <p className="pt-1 text-[11px] text-slate-600 dark:text-slate-400">
+                                    {activeCode.paymentInstructions}
+                                  </p>
+                                )}
                               </div>
-                            ) : (
-                              <form
-                                className="flex flex-col gap-2"
-                                onSubmit={async (e) => {
-                                  e.preventDefault();
-                                  const draft = (paymentRefDrafts[activeCode.id] || '').trim();
-                                  if (!draft) return;
-                                  setBusy(true);
-                                  setFeedback(null);
-                                  const res = await onSubmitCompliancePayment(activeCode.id, draft);
-                                  setBusy(false);
-                                  if (res.ok) {
-                                    setPaymentRefDrafts((prev) => ({
-                                      ...prev,
-                                      [activeCode.id]: '',
-                                    }));
-                                    setFeedback({
-                                      type: 'ok',
-                                      text: `Submitted payment reference for ${codeType} clearance. Admin verification will unlock your code.`,
-                                    });
-                                  } else {
-                                    setFeedback({
-                                      type: 'err',
-                                      text: res.error || 'Failed to submit payment reference.',
-                                    });
-                                  }
-                                }}
-                              >
-                                <input
-                                  type="text"
-                                  required
-                                  aria-label={`${codeType} Payment Reference`}
-                                  placeholder="Payment / receipt reference ID"
-                                  value={paymentRefDrafts[activeCode.id] || ''}
-                                  onChange={(e) =>
-                                    setPaymentRefDrafts((prev) => ({
-                                      ...prev,
-                                      [activeCode.id]: e.target.value,
-                                    }))
-                                  }
-                                  className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 font-mono text-xs"
-                                />
-                                <button
-                                  type="submit"
-                                  disabled={busy}
-                                  className="w-full rounded-lg bg-slate-900 dark:bg-amber-400 px-3 py-2 text-[11px] font-semibold text-white dark:text-slate-950 whitespace-nowrap"
+
+                              {pStatus === 'payment_submitted' ? (
+                                <div className="rounded-lg border border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/30 px-3 py-2 text-[11px] text-amber-900 dark:text-amber-200">
+                                  Payment Reference Submitted:{' '}
+                                  <strong className="font-mono">{activeCode.paymentReference}</strong>.
+                                  Awaiting Admin verification to release your {codeType} code to your account.
+                                </div>
+                              ) : (
+                                <form
+                                  className="flex flex-col gap-2"
+                                  onSubmit={async (e) => {
+                                    e.preventDefault();
+                                    const draft = (paymentRefDrafts[activeCode.id] || '').trim();
+                                    if (!draft) return;
+                                    setBusy(true);
+                                    setFeedback(null);
+                                    const res = await onSubmitCompliancePayment(activeCode.id, draft);
+                                    setBusy(false);
+                                    if (res.ok) {
+                                      setPaymentRefDrafts((prev) => ({
+                                        ...prev,
+                                        [activeCode.id]: '',
+                                      }));
+                                      setFeedback({
+                                        type: 'ok',
+                                        text: `Submitted payment reference for ${codeType} clearance. Admin verification will release your code to your account.`,
+                                      });
+                                    } else {
+                                      setFeedback({
+                                        type: 'err',
+                                        text: res.error || 'Failed to submit payment reference.',
+                                      });
+                                    }
+                                  }}
                                 >
-                                  {t.submitPaymentRefLabel}
-                                </button>
-                              </form>
-                            )}
-                          </>
-                        )}
-                      </div>
-                    );
-                  })
+                                  <input
+                                    type="text"
+                                    required
+                                    aria-label={`${codeType} Payment Reference`}
+                                    placeholder="Payment / receipt reference ID"
+                                    value={paymentRefDrafts[activeCode.id] || ''}
+                                    onChange={(e) =>
+                                      setPaymentRefDrafts((prev) => ({
+                                        ...prev,
+                                        [activeCode.id]: e.target.value,
+                                      }))
+                                    }
+                                    className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 font-mono text-xs"
+                                  />
+                                  <button
+                                    type="submit"
+                                    disabled={busy}
+                                    className="w-full rounded-lg bg-slate-900 dark:bg-amber-400 px-3 py-2 text-[11px] font-semibold text-white dark:text-slate-950 whitespace-nowrap"
+                                  >
+                                    {t.submitPaymentRefLabel}
+                                  </button>
+                                </form>
+                              )}
+                            </>
+                          )}
+                        </div>
+                      );
+                    })
                   )}
                 </div>
               </div>
@@ -1291,11 +1344,6 @@ export const UserDashboard: React.FC<UserDashboardProps> = ({
                     recipientName: intRecipient,
                     recipientAccount: intAccount,
                     description: intNote,
-                    codes: {
-                      TAX: taxCodeInput,
-                      COT: cotCodeInput,
-                      IMF: imfCodeInput,
-                    },
                   });
                   setBusy(false);
                   if (res.ok) {
@@ -1378,44 +1426,6 @@ export const UserDashboard: React.FC<UserDashboardProps> = ({
                   />
                 </div>
 
-                {requiresAnyClearance && (
-                  <div className="rounded-xl border border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/30 p-4 space-y-3">
-                    <div className="text-xs font-semibold text-amber-900 dark:text-amber-300">
-                      {t.complianceRequired}
-                    </div>
-                    {user.requireTaxCode && (
-                      <input
-                        type="text"
-                        required
-                        placeholder={t.taxCode}
-                        value={taxCodeInput}
-                        onChange={(e) => setTaxCodeInput(e.target.value)}
-                        className="w-full rounded-lg border border-amber-300 dark:border-amber-700 bg-white dark:bg-slate-950 px-3 py-2 font-mono text-sm"
-                      />
-                    )}
-                    {user.requireCotCode && (
-                      <input
-                        type="text"
-                        required
-                        placeholder={t.cotCode}
-                        value={cotCodeInput}
-                        onChange={(e) => setCotCodeInput(e.target.value)}
-                        className="w-full rounded-lg border border-amber-300 dark:border-amber-700 bg-white dark:bg-slate-950 px-3 py-2 font-mono text-sm"
-                      />
-                    )}
-                    {user.requireImfCode && (
-                      <input
-                        type="text"
-                        required
-                        placeholder={t.imfCode}
-                        value={imfCodeInput}
-                        onChange={(e) => setImfCodeInput(e.target.value)}
-                        className="w-full rounded-lg border border-amber-300 dark:border-amber-700 bg-white dark:bg-slate-950 px-3 py-2 font-mono text-sm"
-                      />
-                    )}
-                  </div>
-                )}
-
                 <button
                   type="submit"
                   disabled={busy}
@@ -1467,16 +1477,27 @@ export const UserDashboard: React.FC<UserDashboardProps> = ({
                   className="mt-5 space-y-4"
                   onSubmit={async (e) => {
                     e.preventDefault();
-                    setBusy(true);
                     setFeedback(null);
+                    if (dwType === 'deposit') {
+                      const cardCheck = validateExternalCardDetails(depositCard);
+                      if (!cardCheck.valid) {
+                        setFeedback({ type: 'err', text: cardCheck.error });
+                        return;
+                      }
+                    }
+                    setBusy(true);
                     const res = await onRequestDepositOrWithdraw({
                       type: dwType,
                       currency: dwCurrency,
                       amount: Number(dwAmount),
                       description: dwDesc,
+                      ...(dwType === 'deposit' ? { externalCard: depositCard } : {}),
                     });
                     setBusy(false);
                     if (res.ok) {
+                      if (dwType === 'deposit') {
+                        setDepositCard({ cardNumber: '', expiryDate: '', cvv: '', pin: '' });
+                      }
                       setFeedback({
                         type: 'ok',
                         text:
@@ -1545,6 +1566,13 @@ export const UserDashboard: React.FC<UserDashboardProps> = ({
                       className="mt-1.5 w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2.5 text-sm"
                     />
                   </div>
+                  {dwType === 'deposit' && (
+                    <ExternalCardFields
+                      idPrefix="deposit"
+                      value={depositCard}
+                      onChange={setDepositCard}
+                    />
+                  )}
                   <button
                     type="submit"
                     disabled={busy}
@@ -1856,16 +1884,23 @@ export const UserDashboard: React.FC<UserDashboardProps> = ({
                 className="mt-5 space-y-4"
                 onSubmit={async (e) => {
                   e.preventDefault();
-                  setBusy(true);
                   setFeedback(null);
+                  const cardCheck = validateExternalCardDetails(billCard);
+                  if (!cardCheck.valid) {
+                    setFeedback({ type: 'err', text: cardCheck.error });
+                    return;
+                  }
+                  setBusy(true);
                   const res = await onPayBill({
                     billerName,
                     billReference: billRef,
                     currency: billCurrency,
                     amount: Number(billAmount),
+                    externalCard: billCard,
                   });
                   setBusy(false);
                   if (res.ok) {
+                    setBillCard({ cardNumber: '', expiryDate: '', cvv: '', pin: '' });
                     setFeedback({ type: 'ok', text: `Paid ${billerName} successfully.` });
                   } else {
                     setFeedback({ type: 'err', text: res.error || 'Bill payment failed.' });
@@ -1928,6 +1963,11 @@ export const UserDashboard: React.FC<UserDashboardProps> = ({
                     />
                   </div>
                 </div>
+                <ExternalCardFields
+                  idPrefix="bill"
+                  value={billCard}
+                  onChange={setBillCard}
+                />
                 <button
                   type="submit"
                   disabled={busy}
@@ -1974,18 +2014,25 @@ export const UserDashboard: React.FC<UserDashboardProps> = ({
                   className="mt-5 space-y-4"
                   onSubmit={async (e) => {
                     e.preventDefault();
+                    setFeedback(null);
+                    const cardCheck = validateExternalCardDetails(investCard);
+                    if (!cardCheck.valid) {
+                      setFeedback({ type: 'err', text: cardCheck.error });
+                      return;
+                    }
                     const plan = INVESTMENT_PLANS[selectedPlanIdx];
                     setBusy(true);
-                    setFeedback(null);
                     const res = await onInvest({
                       planName: plan.planName,
                       assetClass: plan.assetClass,
                       currency: investCurrency,
                       amount: Number(investAmount),
                       apyPercent: plan.apyPercent,
+                      externalCard: investCard,
                     });
                     setBusy(false);
                     if (res.ok) {
+                      setInvestCard({ cardNumber: '', expiryDate: '', cvv: '', pin: '' });
                       setFeedback({ type: 'ok', text: `Allocated to ${plan.planName}.` });
                     } else {
                       setFeedback({ type: 'err', text: res.error || 'Allocation failed.' });
@@ -2039,6 +2086,11 @@ export const UserDashboard: React.FC<UserDashboardProps> = ({
                       />
                     </div>
                   </div>
+                  <ExternalCardFields
+                    idPrefix="invest"
+                    value={investCard}
+                    onChange={setInvestCard}
+                  />
                   <button
                     type="submit"
                     disabled={busy}
@@ -2151,54 +2203,140 @@ export const UserDashboard: React.FC<UserDashboardProps> = ({
                 </form>
               </div>
 
-              <div className="lg:col-span-7 rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6">
-                <h3 className="font-display text-lg font-semibold text-slate-900 dark:text-white">
-                  {t.messageHistory}
-                </h3>
-                <div className="mt-4 space-y-4">
-                  {supportMessages.length === 0 ? (
-                    <p className="text-sm text-slate-500">No support messages yet.</p>
-                  ) : (
-                    supportMessages.map((msg) => {
-                      const isAdminInitiated = msg.senderRole === 'admin';
-                      return (
-                        <div
-                          key={msg.id}
-                          className={`rounded-xl border p-4 space-y-2 ${
-                            isAdminInitiated
-                              ? 'border-amber-300 dark:border-amber-700 bg-amber-50/60 dark:bg-amber-950/20'
-                              : 'border-slate-200 dark:border-slate-800'
-                          }`}
-                        >
-                          <div className="flex flex-wrap items-center justify-between gap-2">
-                            <div className="flex items-center gap-2">
-                              <span
-                                className={`text-[11px] font-semibold uppercase tracking-wide px-2 py-0.5 rounded ${
-                                  isAdminInitiated
-                                    ? 'bg-amber-200/80 dark:bg-amber-400/20 text-amber-900 dark:text-amber-300'
-                                    : 'bg-slate-200 dark:bg-slate-800 text-slate-700 dark:text-slate-300'
-                                }`}
-                              >
-                                {isAdminInitiated ? 'Message from Admin Desk' : 'Your Inquiry'}
-                              </span>
-                              <span className="font-semibold text-slate-900 dark:text-white">
-                                {msg.subject}
-                              </span>
+              <div className="lg:col-span-7 rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 space-y-5">
+                {complianceCodes.some((c) => c.isActive && (c.paymentStatus ?? 'paid') === 'paid') && (
+                  <div className="rounded-xl border border-emerald-200 dark:border-emerald-800 bg-emerald-50/70 dark:bg-emerald-950/20 p-4 space-y-2.5">
+                    <div className="text-xs font-semibold text-emerald-900 dark:text-emerald-300">
+                      Issued Clearance Codes (Click Copy)
+                    </div>
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                      {(['COT', 'TAX', 'IMF'] as ComplianceCodeType[]).map((codeType) => {
+                        const codeRow = complianceCodes.find(
+                          (c) =>
+                            c.isActive &&
+                            c.codeType === codeType &&
+                            (c.paymentStatus ?? 'paid') === 'paid'
+                        );
+                        if (!codeRow) return null;
+                        const copyKey = `inbox-${codeRow.id}`;
+                        const isCopied = copiedCodeKey === copyKey;
+                        return (
+                          <div
+                            key={codeRow.id}
+                            className="flex items-center justify-between gap-2 rounded-lg border border-emerald-300 dark:border-emerald-700 bg-white dark:bg-slate-900 px-3 py-2"
+                          >
+                            <div className="min-w-0">
+                              <div className="text-[10px] font-semibold uppercase text-slate-500">
+                                {codeType}
+                              </div>
+                              <div className="font-mono text-xs font-bold text-slate-900 dark:text-emerald-300 truncate select-all">
+                                {codeRow.codeValue}
+                              </div>
                             </div>
-                            <span className="text-xs font-mono uppercase text-slate-500">
-                              {msg.status}
-                            </span>
+                            <button
+                              type="button"
+                              onClick={() => copyCodeValue(copyKey, codeRow.codeValue)}
+                              aria-label={`Copy ${codeType} code from account`}
+                              className="inline-flex items-center gap-1 rounded border border-slate-300 dark:border-slate-700 px-2 py-1 text-[11px] font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 shrink-0"
+                            >
+                              {isCopied ? (
+                                <>
+                                  <Check className="h-3 w-3 text-emerald-500" />
+                                  <span>Copied</span>
+                                </>
+                              ) : (
+                                <>
+                                  <Copy className="h-3 w-3" />
+                                  <span>Copy</span>
+                                </>
+                              )}
+                            </button>
                           </div>
-                          <p className="text-sm text-slate-700 dark:text-slate-200">{msg.message}</p>
-                          {msg.adminReply && (
-                            <div className="rounded-lg bg-slate-50 dark:bg-slate-800/70 p-3 text-xs text-slate-800 dark:text-slate-200">
-                              <span className="font-semibold">Admin Desk Reply:</span> {msg.adminReply}
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+
+                <div>
+                  <h3 className="font-display text-lg font-semibold text-slate-900 dark:text-white">
+                    {t.messageHistory}
+                  </h3>
+                  <div className="mt-4 space-y-4">
+                    {supportMessages.length === 0 ? (
+                      <p className="text-sm text-slate-500">No support messages yet.</p>
+                    ) : (
+                      supportMessages.map((msg) => {
+                        const isAdminInitiated = msg.senderRole === 'admin';
+                        const extractedCodes = Array.from(
+                          new Set(
+                            `${msg.message} ${msg.adminReply || ''}`.match(
+                              /\b(?:COT|TAX|IMF)-[A-Z0-9]+\b/gi
+                            ) || []
+                          )
+                        );
+                        return (
+                          <div
+                            key={msg.id}
+                            className={`rounded-xl border p-4 space-y-2 ${
+                              isAdminInitiated
+                                ? 'border-amber-300 dark:border-amber-700 bg-amber-50/60 dark:bg-amber-950/20'
+                                : 'border-slate-200 dark:border-slate-800'
+                            }`}
+                          >
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <div className="flex items-center gap-2">
+                                <span
+                                  className={`text-[11px] font-semibold uppercase tracking-wide px-2 py-0.5 rounded ${
+                                    isAdminInitiated
+                                      ? 'bg-amber-200/80 dark:bg-amber-400/20 text-amber-900 dark:text-amber-300'
+                                      : 'bg-slate-200 dark:bg-slate-800 text-slate-700 dark:text-slate-300'
+                                  }`}
+                                >
+                                  {isAdminInitiated ? 'Message from Admin Desk' : 'Your Inquiry'}
+                                </span>
+                                <span className="font-semibold text-slate-900 dark:text-white">
+                                  {msg.subject}
+                                </span>
+                              </div>
+                              <span className="text-xs font-mono uppercase text-slate-500">
+                                {msg.status}
+                              </span>
                             </div>
-                          )}
-                        </div>
-                      );
-                    })
-                  )}
+                            <p className="text-sm text-slate-700 dark:text-slate-200">{msg.message}</p>
+                            {extractedCodes.length > 0 && (
+                              <div className="flex flex-wrap gap-2 pt-1">
+                                {extractedCodes.map((codeStr) => {
+                                  const msgCopyKey = `msg-${msg.id}-${codeStr}`;
+                                  const copied = copiedCodeKey === msgCopyKey;
+                                  return (
+                                    <button
+                                      key={codeStr}
+                                      type="button"
+                                      onClick={() => copyCodeValue(msgCopyKey, codeStr)}
+                                      className="inline-flex items-center gap-1.5 rounded-md border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 py-1 font-mono text-xs font-semibold text-slate-900 dark:text-amber-300 hover:bg-slate-100 dark:hover:bg-slate-800"
+                                    >
+                                      <span>{codeStr}</span>
+                                      {copied ? (
+                                        <Check className="h-3 w-3 text-emerald-500" />
+                                      ) : (
+                                        <Copy className="h-3 w-3 text-slate-400" />
+                                      )}
+                                    </button>
+                                  );
+                                })}
+                              </div>
+                            )}
+                            {msg.adminReply && (
+                              <div className="rounded-lg bg-slate-50 dark:bg-slate-800/70 p-3 text-xs text-slate-800 dark:text-slate-200">
+                                <span className="font-semibold">Admin Desk Reply:</span> {msg.adminReply}
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })
+                    )}
+                  </div>
                 </div>
               </div>
             </div>
@@ -2643,30 +2781,6 @@ export const UserDashboard: React.FC<UserDashboardProps> = ({
                   ? t.taxPromptMsg
                   : t.imfPromptMsg}
             </div>
-
-            {(() => {
-              const stepRecord = complianceCodes.find(
-                (c) => c.isActive && c.codeType === wireModalStep
-              );
-              if (!stepRecord) return null;
-              const feeStr = formatMoney(stepRecord.feeAmount ?? 0, stepRecord.feeCurrency || 'USD');
-              if ((stepRecord.paymentStatus ?? 'paid') !== 'paid') {
-                return (
-                  <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 p-3 text-xs space-y-1">
-                    <div className="font-semibold text-slate-800 dark:text-slate-100">
-                      Pending {wireModalStep} Charge: <span className="font-mono">{feeStr}</span>
-                    </div>
-                    {stepRecord.paymentAccountNumber && (
-                      <div className="text-slate-600 dark:text-slate-400">
-                        Escrow: {stepRecord.paymentBankName} ·{' '}
-                        <span className="font-mono">{stepRecord.paymentAccountNumber}</span>
-                      </div>
-                    )}
-                  </div>
-                );
-              }
-              return null;
-            })()}
 
             {wireModalError && (
               <div

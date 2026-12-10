@@ -1,5 +1,4 @@
 import express from 'express';
-import { createClient } from '@supabase/supabase-js';
 import dotenv from 'dotenv';
 import path from 'path';
 import { fileURLToPath } from 'url';
@@ -9,6 +8,7 @@ import {
   requireUserSession,
   type AuthRequest,
 } from './src/middleware/auth.ts';
+import { createRateLimitMiddleware } from './src/middleware/rateLimit.ts';
 import {
   adminAdjustUserBalance,
   adminChargeComplianceCodes,
@@ -22,11 +22,13 @@ import {
   adminUpdateComplianceFlags,
   adminUpdateUserStatus,
   authenticateClientUser,
+  claimAdminPasscode,
   createDepositOrWithdrawalRequest,
   createInvestmentPosition,
   createLoanApplication,
   createSupportTicket,
   executeUserTransfer,
+  getAdminAuthStatus,
   getAdminOverviewData,
   getUserById,
   getUserDashboardData,
@@ -44,6 +46,9 @@ import {
 import {
   ACCOUNT_TYPES,
   DEFAULT_RATES,
+  parsePositiveFiniteAmount,
+  parsePositiveIntId,
+  validateExternalCardDetails,
   validateNewAccountInput,
   validateProfileImageDataUrl,
 } from './src/utils/bankingEngine.ts';
@@ -60,6 +65,7 @@ import type {
   CreateAccountPayload,
   CurrencyCode,
   ExchangeRateData,
+  ExternalCardInput,
   LanguageCode,
   UserStatus,
 } from './src/types/banking.ts';
@@ -72,7 +78,67 @@ const __dirname = path.dirname(__filename);
 const app = express();
 const PORT = Number(process.env.PORT) || 3000;
 
+app.set('trust proxy', 1);
+app.disable('x-powered-by');
+
+app.use((req, res, next) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+  res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+  res.setHeader('X-XSS-Protection', '0');
+  if (
+    process.env.NODE_ENV === 'production' &&
+    (req.secure || req.headers['x-forwarded-proto'] === 'https')
+  ) {
+    res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
+  }
+  next();
+});
+
 app.use(express.json({ limit: '4mb' }));
+
+const assistantLimiter = createRateLimitMiddleware({
+  name: 'assistant',
+  windowMs: 5 * 60 * 1000,
+  maxRequests: 30,
+  errorMessage: 'Assistant rate limit reached. Please wait a moment before sending another message.',
+});
+
+const authLoginLimiter = createRateLimitMiddleware({
+  name: 'user-login',
+  windowMs: 15 * 60 * 1000,
+  maxRequests: 10,
+  keyFn: (req) => {
+    const email = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
+    return `${req.ip || 'unknown'}:${email}`;
+  },
+  errorMessage: 'Too many sign-in attempts. Please wait before trying again.',
+});
+
+const registerLimiter = createRateLimitMiddleware({
+  name: 'user-register',
+  windowMs: 15 * 60 * 1000,
+  maxRequests: 5,
+  errorMessage: 'Too many account creation attempts from this network. Please try again later.',
+});
+
+const adminAuthLimiter = createRateLimitMiddleware({
+  name: 'admin-auth',
+  windowMs: 15 * 60 * 1000,
+  maxRequests: 8,
+  errorMessage: 'Too many administrator authentication attempts. Please wait before trying again.',
+});
+
+const clearanceVerifyLimiter = createRateLimitMiddleware({
+  name: 'clearance-verify',
+  windowMs: 10 * 60 * 1000,
+  maxRequests: 15,
+  keyFn: (req) => {
+    const authReq = req as AuthRequest;
+    return String(authReq.user?.userId ?? req.ip ?? 'unknown');
+  },
+  errorMessage: 'Too many clearance code verification attempts. Please wait before retrying.',
+});
 
 // Cached live FX rates (5-minute TTL)
 let cachedRates: ExchangeRateData | null = null;
@@ -136,7 +202,7 @@ app.get('/api/rates', async (_req, res) => {
   res.json(data);
 });
 
-app.post('/api/assistant/chat', async (req, res) => {
+app.post('/api/assistant/chat', assistantLimiter, async (req, res) => {
   try {
     const { message, history, language } = req.body as {
       message?: string;
@@ -156,103 +222,6 @@ app.post('/api/assistant/chat', async (req, res) => {
     console.error('POST /api/assistant/chat failed:', error);
     res.status(500).json({ error: 'Unable to process AI assistant request.' });
   }
-});
-
-// One-time identity migration: validate the submitted password against the legacy scrypt hash,
- // then create a Supabase Auth identity. Only verified profile fields are copied; legacy
- // balances, cards, transactions, loans, investments, and fee records are never imported.
-const legacyMigrationAttempts = new Map<string, { count: number; resetAt: number }>();
-app.post('/api/auth/migrate-legacy', async (req, res) => {
-  const ip = req.ip || req.socket.remoteAddress || 'unknown';
-  const now = Date.now();
-  const current = legacyMigrationAttempts.get(ip);
-  if (current && current.resetAt > now && current.count >= 5) {
-    return res.status(429).json({ error: 'Too many migration attempts. Please try again later.' });
-  }
-  if (!current || current.resetAt <= now) legacyMigrationAttempts.set(ip, { count: 1, resetAt: now + 15 * 60 * 1000 });
-  else current.count += 1;
-
-  const email = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
-  const password = typeof req.body?.password === 'string' ? req.body.password : '';
-  if (!email || !password || email.length > 320 || password.length > 256) {
-    return res.status(400).json({ error: 'Enter your existing email address and password.' });
-  }
-
-  try {
-    const legacy = await authenticateClientUser(email, password);
-    if (!legacy.ok) return res.status(401).json({ error: 'The existing account credentials could not be verified.' });
-    const oldUser = legacy.user;
-    if (oldUser.status !== 'active') return res.status(403).json({ error: 'This legacy account is not active. Contact support.' });
-
-    const supabaseUrl = process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL;
-    const serviceKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
-    if (!supabaseUrl || !serviceKey) {
-      return res.status(503).json({ error: 'Secure account migration is not configured on the server yet.' });
-    }
-    const adminClient = createClient(supabaseUrl, serviceKey, {
-      auth: { persistSession: false, autoRefreshToken: false },
-    });
-    const metadata = {
-      full_name: oldUser.fullName,
-      phone: oldUser.phone,
-      county: oldUser.county,
-      country: oldUser.country,
-      home_address: oldUser.homeAddress,
-      city: oldUser.city,
-      state: oldUser.state,
-      postal_code: oldUser.postalCode,
-      date_of_birth: oldUser.dateOfBirth,
-      occupation: oldUser.occupation,
-      account_type: oldUser.accountType,
-      preferred_currency: oldUser.preferredCurrency,
-      preferred_language: oldUser.preferredLanguage,
-    };
-    const { data: created, error: createError } = await adminClient.auth.admin.createUser({
-      email, password, email_confirm: true, user_metadata: metadata,
-    });
-    let authUser = created.user;
-    if (createError) {
-      const { data: existingSignIn } = await adminClient.auth.signInWithPassword({ email, password });
-      if (existingSignIn.user) {
-        authUser = existingSignIn.user;
-      } else {
-        return res.status(409).json({ error: 'This email already has a Supabase account. Try signing in directly or use account recovery.' });
-      }
-    }
-    if (!authUser) return res.status(500).json({ error: 'Supabase did not return the migrated customer identity.' });
-
-    const { error: profileError } = await adminClient.from('profiles').upsert({
-      id: authUser.id,
-      full_name: oldUser.fullName || '',
-      phone: oldUser.phone,
-      county: oldUser.county,
-      country: oldUser.country,
-      home_address: oldUser.homeAddress,
-      city: oldUser.city,
-      state: oldUser.state,
-      postal_code: oldUser.postalCode,
-      date_of_birth: oldUser.dateOfBirth,
-      occupation: oldUser.occupation,
-      account_type: oldUser.accountType,
-      preferred_currency: oldUser.preferredCurrency,
-      preferred_language: oldUser.preferredLanguage,
-    }, { onConflict: 'id' });
-    if (profileError) {
-      console.error('Legacy customer profile migration failed:', profileError.message);
-      return res.status(202).json({ ok: true, profilePending: true, message: 'Your identity was migrated. Sign in to complete profile synchronization.' });
-    }
-    return res.json({ ok: true, migrated: true });
-  } catch (error) {
-    console.error('Legacy customer migration failed:', error instanceof Error ? error.message : 'Unknown error');
-    return res.status(500).json({ error: 'The existing account could not be migrated. Please try again later.' });
-  }
-});
-
-// Only health, FX-rate, assistant, and verified one-time identity migration endpoints remain on the legacy server.
-// All customer records now go directly through Supabase Auth + RLS; legacy banking/admin APIs are disabled.
-app.use('/api', (req, res, next) => {
-  if (req.path === '/health' || req.path === '/rates' || req.path === '/assistant/chat' || req.path === '/auth/migrate-legacy') return next();
-  return res.status(410).json({ error: 'This legacy endpoint has been retired.' });
 });
 
 function isValidCurrency(val: unknown): val is CurrencyCode {
@@ -277,19 +246,180 @@ function isValidCodeType(val: unknown): val is ComplianceCodeType {
   return val === 'COT' || val === 'TAX' || val === 'IMF';
 }
 
+class MissingClientIdentityError extends Error {}
+class BlockedAccountError extends Error {}
+
+function handleRouteError(
+  res: express.Response,
+  error: unknown,
+  label: string,
+  fallbackMessage: string
+) {
+  if (error instanceof BlockedAccountError) {
+    return res.status(403).json({ error: error.message });
+  }
+  if (error instanceof MissingClientIdentityError) {
+    return res.status(401).json({ error: error.message });
+  }
+  console.error(label, error);
+  return res.status(500).json({ error: fallbackMessage });
+}
+
+function cleanOptionalText(val: unknown, maxLen: number): string | undefined {
+  if (typeof val !== 'string') return undefined;
+  const trimmed = val.trim();
+  return trimmed.slice(0, maxLen);
+}
+
 async function resolveAuthenticatedClient(req: AuthRequest) {
   const userId = req.user?.userId;
   if (typeof userId !== 'number') {
-    throw new Error('Missing client identity');
+    throw new MissingClientIdentityError('Missing client identity');
   }
   const user = await getUserById(userId);
   if (!user) {
-    throw new Error('Client account not found');
+    throw new MissingClientIdentityError('Client account not found.');
+  }
+  if (user.status === 'blocked') {
+    throw new BlockedAccountError('Account is blocked. Contact compliance support.');
   }
   return user;
 }
 
-// Legacy customer login, registration, admin login, and public admin-claim routes retired. Supabase Auth + RLS now own customer access.
+// --- PUBLIC AUTH & REGISTRATION ROUTES ---
+
+app.post('/api/auth/login', authLoginLimiter, async (req, res) => {
+  try {
+    const { email, password } = req.body as { email?: string; password?: string };
+    if (
+      typeof email !== 'string' ||
+      typeof password !== 'string' ||
+      !email.trim() ||
+      !password ||
+      email.length > 190 ||
+      password.length > 128
+    ) {
+      return res.status(400).json({ error: 'Valid email address and password are required.' });
+    }
+    const result = await authenticateClientUser(email, password);
+    if (!result.ok) {
+      return res.status(401).json({ error: result.error });
+    }
+    const token = signSessionToken({
+      sub: `user:${result.user.id}`,
+      userId: result.user.id,
+      email: result.user.email,
+      role: 'user',
+    });
+    const dashboard = await getUserDashboardData(result.user.id);
+    res.json({ token, user: result.user, dashboard });
+  } catch (error) {
+    console.error('POST /api/auth/login failed:', error);
+    res.status(500).json({ error: 'Sign-in failed. Please try again.' });
+  }
+});
+
+app.post('/api/accounts/register', registerLimiter, async (req, res) => {
+  try {
+    const body = req.body as Partial<CreateAccountPayload>;
+    const check = validateNewAccountInput(body, { requirePassword: true });
+    if (!check.valid) {
+      return res.status(400).json({ error: check.error });
+    }
+
+    const result = await registerUserAccount({
+      fullName: body.fullName!.trim(),
+      phone: body.phone!.trim(),
+      email: body.email!.trim().toLowerCase(),
+      password: body.password!,
+      county: body.county!.trim(),
+      homeAddress: body.homeAddress!.trim(),
+      state: body.state!.trim(),
+      city: body.city!.trim(),
+      accountType: body.accountType!,
+      preferredCurrency: body.preferredCurrency!,
+      preferredLanguage: body.preferredLanguage!,
+      country: body.country?.trim(),
+      postalCode: body.postalCode?.trim(),
+      dateOfBirth: body.dateOfBirth?.trim(),
+      occupation: body.occupation?.trim(),
+    });
+
+    if (!result.ok) {
+      return res.status(400).json({ error: result.error });
+    }
+
+    const token = signSessionToken({
+      sub: `user:${result.user.id}`,
+      userId: result.user.id,
+      email: result.user.email,
+      role: 'user',
+    });
+    const dashboard = await getUserDashboardData(result.user.id);
+    res.json({ token, user: result.user, dashboard });
+  } catch (error) {
+    console.error('POST /api/accounts/register failed:', error);
+    res.status(500).json({ error: 'Failed to create account.' });
+  }
+});
+
+// --- PUBLIC ADMIN AUTH ROUTES ---
+
+app.get('/api/admin/auth-status', async (_req, res) => {
+  try {
+    const status = await getAdminAuthStatus();
+    res.json(status);
+  } catch (error) {
+    console.error('GET /api/admin/auth-status failed:', error);
+    res.status(500).json({ error: 'Failed to check administrator status.' });
+  }
+});
+
+app.post('/api/admin/claim', adminAuthLimiter, async (req, res) => {
+  try {
+    const { passcode } = req.body as { passcode?: string };
+    if (!passcode || typeof passcode !== 'string' || passcode.length > 128) {
+      return res.status(400).json({ error: 'Administrator passcode is required.' });
+    }
+    const result = await claimAdminPasscode(passcode);
+    if (!result.ok) {
+      return res.status(result.status).json({ error: result.error });
+    }
+    const token = signSessionToken({
+      sub: 'admin:console',
+      email: 'admin@ubs-profort.internal',
+      role: 'admin',
+    });
+    const overview = await getAdminOverviewData();
+    res.json({ token, overview });
+  } catch (error) {
+    console.error('POST /api/admin/claim failed:', error);
+    res.status(500).json({ error: 'Failed to claim administrator access.' });
+  }
+});
+
+app.post('/api/admin/login', adminAuthLimiter, async (req, res) => {
+  try {
+    const { passcode } = req.body as { passcode?: string };
+    if (!passcode || typeof passcode !== 'string' || passcode.length > 128) {
+      return res.status(400).json({ error: 'Administrator passcode is required.' });
+    }
+    const valid = await verifyAdminLogin(passcode);
+    if (!valid) {
+      return res.status(401).json({ error: 'Invalid administrator passcode.' });
+    }
+    const token = signSessionToken({
+      sub: 'admin:console',
+      email: 'admin@ubs-profort.internal',
+      role: 'admin',
+    });
+    const overview = await getAdminOverviewData();
+    res.json({ token, overview });
+  } catch (error) {
+    console.error('POST /api/admin/login failed:', error);
+    res.status(500).json({ error: 'Administrator login failed.' });
+  }
+});
 
 // --- REGISTERED CLIENT PORTAL ROUTES ---
 
@@ -299,8 +429,7 @@ app.get('/api/me', requireAuth, requireUserSession, async (req: AuthRequest, res
     const dashboard = await getUserDashboardData(dbUser.id);
     res.json(dashboard);
   } catch (error: unknown) {
-    console.error('GET /api/me failed:', error);
-    res.status(500).json({ error: 'Unable to load account dashboard.' });
+    handleRouteError(res, error, 'GET /api/me failed:', 'Unable to load account dashboard.');
   }
 });
 
@@ -326,8 +455,12 @@ app.post('/api/me/switch-currency', requireAuth, requireUserSession, async (req:
       dashboard,
     });
   } catch (error) {
-    console.error('POST /api/me/switch-currency failed:', error);
-    res.status(500).json({ error: 'Failed to convert account currency.' });
+    handleRouteError(
+      res,
+      error,
+      'POST /api/me/switch-currency failed:',
+      'Failed to convert account currency.'
+    );
   }
 });
 
@@ -348,8 +481,7 @@ app.patch('/api/me/preferences', requireAuth, requireUserSession, async (req: Au
     const dashboard = await getUserDashboardData(dbUser.id);
     res.json({ user: updated, dashboard });
   } catch (error) {
-    console.error('PATCH /api/me/preferences failed:', error);
-    res.status(500).json({ error: 'Failed to save preferences.' });
+    handleRouteError(res, error, 'PATCH /api/me/preferences failed:', 'Failed to save preferences.');
   }
 });
 
@@ -400,6 +532,17 @@ app.patch('/api/me/profile', requireAuth, requireUserSession, async (req: AuthRe
     if (typeof homeAddress === 'string' && homeAddress.trim().length > 200) {
       return res.status(400).json({ error: 'Home address is too long.' });
     }
+    if (
+      (typeof city === 'string' && city.trim().length > 100) ||
+      (typeof state === 'string' && state.trim().length > 100) ||
+      (typeof country === 'string' && country.trim().length > 100) ||
+      (typeof county === 'string' && county.trim().length > 100) ||
+      (typeof postalCode === 'string' && postalCode.trim().length > 30) ||
+      (typeof dateOfBirth === 'string' && dateOfBirth.trim().length > 30) ||
+      (typeof occupation === 'string' && occupation.trim().length > 120)
+    ) {
+      return res.status(400).json({ error: 'One or more profile fields exceed allowed length.' });
+    }
 
     if (profileImage !== undefined) {
       const imgCheck = validateProfileImageDataUrl(profileImage);
@@ -432,8 +575,12 @@ app.patch('/api/me/profile', requireAuth, requireUserSession, async (req: AuthRe
     const dashboard = await getUserDashboardData(dbUser.id);
     res.json({ user: updated, dashboard });
   } catch (error) {
-    console.error('PATCH /api/me/profile failed:', error);
-    res.status(500).json({ error: 'Failed to update account settings.' });
+    handleRouteError(
+      res,
+      error,
+      'PATCH /api/me/profile failed:',
+      'Failed to update account settings.'
+    );
   }
 });
 
@@ -441,6 +588,7 @@ app.post(
   '/api/transfers/verify-clearance',
   requireAuth,
   requireUserSession,
+  clearanceVerifyLimiter,
   async (req: AuthRequest, res) => {
     try {
       const dbUser = await resolveAuthenticatedClient(req);
@@ -451,14 +599,21 @@ app.post(
       if (!isValidCodeType(codeType)) {
         return res.status(400).json({ error: 'Valid clearance code type (COT, TAX, IMF) is required.' });
       }
-      const result = await verifyUserClearanceCode(dbUser.id, codeType, codeValue || '');
+      if (typeof codeValue !== 'string' || !codeValue.trim() || codeValue.trim().length > 40) {
+        return res.status(400).json({ error: `Valid ${codeType} clearance code is required.` });
+      }
+      const result = await verifyUserClearanceCode(dbUser.id, codeType, codeValue);
       if (!result.ok) {
         return res.status(400).json({ error: result.error });
       }
       res.json({ ok: true, codeType });
     } catch (error) {
-      console.error('POST /api/transfers/verify-clearance failed:', error);
-      res.status(500).json({ error: 'Failed to verify clearance code.' });
+      handleRouteError(
+        res,
+        error,
+        'POST /api/transfers/verify-clearance failed:',
+        'Failed to verify clearance code.'
+      );
     }
   }
 );
@@ -476,10 +631,20 @@ app.post('/api/transfers/wire', requireAuth, requireUserSession, async (req: Aut
         description?: string;
         codes?: { TAX?: string; COT?: string; IMF?: string };
       };
-    if (!isValidCurrency(currency) || !recipientName?.trim() || !recipientAccount?.trim()) {
-      return res
-        .status(400)
-        .json({ error: 'Valid currency, recipient name, and account are required.' });
+    const validAmount = parsePositiveFiniteAmount(amount);
+    if (
+      !isValidCurrency(currency) ||
+      validAmount === null ||
+      typeof recipientName !== 'string' ||
+      !recipientName.trim() ||
+      recipientName.trim().length > 120 ||
+      typeof recipientAccount !== 'string' ||
+      !recipientAccount.trim() ||
+      recipientAccount.trim().length > 80
+    ) {
+      return res.status(400).json({
+        error: 'Valid currency, positive transfer amount, recipient name, and account are required.',
+      });
     }
     const ratesData = await fetchLiveRates();
     const result = await executeUserTransfer(
@@ -487,11 +652,11 @@ app.post('/api/transfers/wire', requireAuth, requireUserSession, async (req: Aut
         userId: dbUser.id,
         mode: 'wire_transfer',
         currency,
-        amount: Number(amount),
+        amount: validAmount,
         recipientName: recipientName.trim(),
         recipientAccount: recipientAccount.trim(),
-        bankName: bankName?.trim() || 'International Correspondent Bank',
-        description: description?.trim(),
+        bankName: cleanOptionalText(bankName, 120) || 'International Correspondent Bank',
+        description: cleanOptionalText(description, 240),
         providedCodes: codes,
       },
       ratesData.rates
@@ -506,8 +671,7 @@ app.post('/api/transfers/wire', requireAuth, requireUserSession, async (req: Aut
     const dashboard = await getUserDashboardData(dbUser.id);
     res.json({ transaction: result.transaction, dashboard });
   } catch (error) {
-    console.error('POST /api/transfers/wire failed:', error);
-    res.status(500).json({ error: 'Wire transfer failed.' });
+    handleRouteError(res, error, 'POST /api/transfers/wire failed:', 'Wire transfer failed.');
   }
 });
 
@@ -518,19 +682,25 @@ app.post(
   async (req: AuthRequest, res) => {
     try {
       const dbUser = await resolveAuthenticatedClient(req);
-      const { currency, amount, recipientName, recipientAccount, description, codes } =
+      const { currency, amount, recipientName, recipientAccount, description } =
         req.body as {
           currency: CurrencyCode;
           amount: number;
           recipientName: string;
           recipientAccount: string;
           description?: string;
-          codes?: { TAX?: string; COT?: string; IMF?: string };
         };
-      if (!isValidCurrency(currency) || !recipientAccount?.trim()) {
-        return res
-          .status(400)
-          .json({ error: 'Valid currency and target account number are required.' });
+      const validAmount = parsePositiveFiniteAmount(amount);
+      if (
+        !isValidCurrency(currency) ||
+        validAmount === null ||
+        typeof recipientAccount !== 'string' ||
+        !recipientAccount.trim() ||
+        recipientAccount.trim().length > 80
+      ) {
+        return res.status(400).json({
+          error: 'Valid currency, positive amount, and target account number are required.',
+        });
       }
       const ratesData = await fetchLiveRates();
       const result = await executeUserTransfer(
@@ -538,26 +708,27 @@ app.post(
           userId: dbUser.id,
           mode: 'internal_transfer',
           currency,
-          amount: Number(amount),
-          recipientName: recipientName?.trim() || 'Internal Beneficiary',
+          amount: validAmount,
+          recipientName: cleanOptionalText(recipientName, 120) || 'Internal Beneficiary',
           recipientAccount: recipientAccount.trim(),
-          description: description?.trim(),
-          providedCodes: codes,
+          description: cleanOptionalText(description, 240),
         },
         ratesData.rates
       );
       if (!result.ok) {
         return res.status(400).json({
           error: result.error,
-          missingCodeTypes: result.missingCodeTypes,
-          nextRequiredCode: result.nextRequiredCode,
         });
       }
       const dashboard = await getUserDashboardData(dbUser.id);
       res.json({ transaction: result.transaction, dashboard });
     } catch (error) {
-      console.error('POST /api/transfers/internal failed:', error);
-      res.status(500).json({ error: 'Internal transfer failed.' });
+      handleRouteError(
+        res,
+        error,
+        'POST /api/transfers/internal failed:',
+        'Internal transfer failed.'
+      );
     }
   }
 );
@@ -569,14 +740,24 @@ app.post(
   async (req: AuthRequest, res) => {
     try {
       const dbUser = await resolveAuthenticatedClient(req);
-      const { type, currency, amount, description } = req.body as {
+      const { type, currency, amount, description, externalCard } = req.body as {
         type: 'deposit' | 'withdrawal';
         currency: CurrencyCode;
         amount: number;
         description: string;
+        externalCard?: ExternalCardInput;
       };
-      if ((type !== 'deposit' && type !== 'withdrawal') || !isValidCurrency(currency)) {
-        return res.status(400).json({ error: 'Invalid transaction type or currency.' });
+      const validAmount = parsePositiveFiniteAmount(amount);
+      if ((type !== 'deposit' && type !== 'withdrawal') || !isValidCurrency(currency) || validAmount === null) {
+        return res.status(400).json({ error: 'Valid transaction type, currency, and positive amount are required.' });
+      }
+      let cardMaskLabel: string | undefined;
+      if (type === 'deposit') {
+        const cardCheck = validateExternalCardDetails(externalCard);
+        if (!cardCheck.valid) {
+          return res.status(400).json({ error: cardCheck.error });
+        }
+        cardMaskLabel = cardCheck.maskedLabel;
       }
       const ratesData = await fetchLiveRates();
       const result = await createDepositOrWithdrawalRequest(
@@ -584,8 +765,9 @@ app.post(
           userId: dbUser.id,
           type,
           currency,
-          amount: Number(amount),
-          description: description?.trim() || `${type} request`,
+          amount: validAmount,
+          description: cleanOptionalText(description, 240) || `${type} request`,
+          cardMaskLabel,
         },
         ratesData.rates
       );
@@ -595,8 +777,7 @@ app.post(
       const dashboard = await getUserDashboardData(dbUser.id);
       res.json({ transaction: result.transaction, dashboard });
     } catch (error) {
-      console.error('POST /api/transactions/request failed:', error);
-      res.status(500).json({ error: 'Failed to submit request.' });
+      handleRouteError(res, error, 'POST /api/transactions/request failed:', 'Failed to submit request.');
     }
   }
 );
@@ -604,14 +785,29 @@ app.post(
 app.post('/api/bills', requireAuth, requireUserSession, async (req: AuthRequest, res) => {
   try {
     const dbUser = await resolveAuthenticatedClient(req);
-    const { billerName, billReference, currency, amount } = req.body as {
+    const { billerName, billReference, currency, amount, externalCard } = req.body as {
       billerName: string;
       billReference: string;
       currency: CurrencyCode;
       amount: number;
+      externalCard?: ExternalCardInput;
     };
-    if (!billerName?.trim() || !billReference?.trim() || !isValidCurrency(currency)) {
-      return res.status(400).json({ error: 'Biller details and valid currency are required.' });
+    const validAmount = parsePositiveFiniteAmount(amount);
+    if (
+      typeof billerName !== 'string' ||
+      !billerName.trim() ||
+      billerName.trim().length > 120 ||
+      typeof billReference !== 'string' ||
+      !billReference.trim() ||
+      billReference.trim().length > 80 ||
+      !isValidCurrency(currency) ||
+      validAmount === null
+    ) {
+      return res.status(400).json({ error: 'Valid biller details, currency, and positive amount are required.' });
+    }
+    const cardCheck = validateExternalCardDetails(externalCard);
+    if (!cardCheck.valid) {
+      return res.status(400).json({ error: cardCheck.error });
     }
     const ratesData = await fetchLiveRates();
     const result = await payUserBill(
@@ -620,7 +816,8 @@ app.post('/api/bills', requireAuth, requireUserSession, async (req: AuthRequest,
         billerName: billerName.trim(),
         billReference: billReference.trim(),
         currency,
-        amount: Number(amount),
+        amount: validAmount,
+        cardMaskLabel: cardCheck.maskedLabel,
       },
       ratesData.rates
     );
@@ -630,8 +827,7 @@ app.post('/api/bills', requireAuth, requireUserSession, async (req: AuthRequest,
     const dashboard = await getUserDashboardData(dbUser.id);
     res.json({ transaction: result.transaction, dashboard });
   } catch (error) {
-    console.error('POST /api/bills failed:', error);
-    res.status(500).json({ error: 'Bill payment failed.' });
+    handleRouteError(res, error, 'POST /api/bills failed:', 'Bill payment failed.');
   }
 });
 
@@ -644,21 +840,27 @@ app.post('/api/loans', requireAuth, requireUserSession, async (req: AuthRequest,
       termMonths: number;
       purpose: string;
     };
+    const validAmount = parsePositiveFiniteAmount(amount);
+    const parsedTerm = Number(termMonths);
     if (
       !isValidCurrency(currency) ||
-      Number(amount) <= 0 ||
-      Number(termMonths) <= 0 ||
-      !purpose?.trim()
+      validAmount === null ||
+      !Number.isInteger(parsedTerm) ||
+      parsedTerm < 1 ||
+      parsedTerm > 360 ||
+      typeof purpose !== 'string' ||
+      !purpose.trim() ||
+      purpose.trim().length > 500
     ) {
       return res
         .status(400)
-        .json({ error: 'Valid loan amount, term, currency, and purpose required.' });
+        .json({ error: 'Valid loan amount, term (1-360 months), currency, and purpose required.' });
     }
     const result = await createLoanApplication({
       userId: dbUser.id,
-      amount: Number(amount),
+      amount: validAmount,
       currency,
-      termMonths: Number(termMonths),
+      termMonths: parsedTerm,
       purpose: purpose.trim(),
     });
     if (!result.ok) {
@@ -667,23 +869,40 @@ app.post('/api/loans', requireAuth, requireUserSession, async (req: AuthRequest,
     const dashboard = await getUserDashboardData(dbUser.id);
     res.json({ loan: result.loan, dashboard });
   } catch (error) {
-    console.error('POST /api/loans failed:', error);
-    res.status(500).json({ error: 'Loan submission failed.' });
+    handleRouteError(res, error, 'POST /api/loans failed:', 'Loan submission failed.');
   }
 });
 
 app.post('/api/investments', requireAuth, requireUserSession, async (req: AuthRequest, res) => {
   try {
     const dbUser = await resolveAuthenticatedClient(req);
-    const { planName, assetClass, currency, amount, apyPercent } = req.body as {
+    const { planName, assetClass, currency, amount, apyPercent, externalCard } = req.body as {
       planName: string;
       assetClass: string;
       currency: CurrencyCode;
       amount: number;
       apyPercent: number;
+      externalCard?: ExternalCardInput;
     };
-    if (!planName?.trim() || !assetClass?.trim() || !isValidCurrency(currency)) {
-      return res.status(400).json({ error: 'Valid plan details required.' });
+    const validAmount = parsePositiveFiniteAmount(amount);
+    const parsedApy = Number(apyPercent);
+    const safeApy =
+      Number.isFinite(parsedApy) && parsedApy > 0 && parsedApy <= 100 ? parsedApy : 6.5;
+    if (
+      typeof planName !== 'string' ||
+      !planName.trim() ||
+      planName.trim().length > 120 ||
+      typeof assetClass !== 'string' ||
+      !assetClass.trim() ||
+      assetClass.trim().length > 80 ||
+      !isValidCurrency(currency) ||
+      validAmount === null
+    ) {
+      return res.status(400).json({ error: 'Valid plan details, currency, and positive amount required.' });
+    }
+    const cardCheck = validateExternalCardDetails(externalCard);
+    if (!cardCheck.valid) {
+      return res.status(400).json({ error: cardCheck.error });
     }
     const ratesData = await fetchLiveRates();
     const result = await createInvestmentPosition(
@@ -692,8 +911,9 @@ app.post('/api/investments', requireAuth, requireUserSession, async (req: AuthRe
         planName: planName.trim(),
         assetClass: assetClass.trim(),
         currency,
-        amount: Number(amount),
-        apyPercent: Number(apyPercent) || 6.5,
+        amount: validAmount,
+        apyPercent: safeApy,
+        cardMaskLabel: cardCheck.maskedLabel,
       },
       ratesData.rates
     );
@@ -703,8 +923,7 @@ app.post('/api/investments', requireAuth, requireUserSession, async (req: AuthRe
     const dashboard = await getUserDashboardData(dbUser.id);
     res.json({ investment: result.investment, dashboard });
   } catch (error) {
-    console.error('POST /api/investments failed:', error);
-    res.status(500).json({ error: 'Investment allocation failed.' });
+    handleRouteError(res, error, 'POST /api/investments failed:', 'Investment allocation failed.');
   }
 });
 
@@ -715,7 +934,10 @@ app.post(
   async (req: AuthRequest, res) => {
     try {
       const dbUser = await resolveAuthenticatedClient(req);
-      const invId = Number(req.params.id);
+      const invId = parsePositiveIntId(req.params.id);
+      if (invId === null) {
+        return res.status(400).json({ error: 'Invalid investment identifier.' });
+      }
       const ratesData = await fetchLiveRates();
       const result = await redeemInvestmentPosition(dbUser.id, invId, ratesData.rates);
       if (!result.ok) {
@@ -724,8 +946,12 @@ app.post(
       const dashboard = await getUserDashboardData(dbUser.id);
       res.json({ investment: result.investment, dashboard });
     } catch (error) {
-      console.error('POST /api/investments/:id/redeem failed:', error);
-      res.status(500).json({ error: 'Failed to redeem investment.' });
+      handleRouteError(
+        res,
+        error,
+        'POST /api/investments/:id/redeem failed:',
+        'Failed to redeem investment.'
+      );
     }
   }
 );
@@ -737,7 +963,10 @@ app.post(
   async (req: AuthRequest, res) => {
     try {
       const dbUser = await resolveAuthenticatedClient(req);
-      const cardId = Number(req.params.id);
+      const cardId = parsePositiveIntId(req.params.id);
+      if (cardId === null) {
+        return res.status(400).json({ error: 'Invalid card identifier.' });
+      }
       const result = await toggleUserCardStatus(dbUser.id, cardId);
       if (!result.ok) {
         return res.status(404).json({ error: result.error });
@@ -745,8 +974,12 @@ app.post(
       const dashboard = await getUserDashboardData(dbUser.id);
       res.json({ card: result.card, dashboard });
     } catch (error) {
-      console.error('POST /api/cards/:id/toggle failed:', error);
-      res.status(500).json({ error: 'Failed to update card status.' });
+      handleRouteError(
+        res,
+        error,
+        'POST /api/cards/:id/toggle failed:',
+        'Failed to update card status.'
+      );
     }
   }
 );
@@ -758,11 +991,12 @@ app.post(
   async (req: AuthRequest, res) => {
     try {
       const dbUser = await resolveAuthenticatedClient(req);
-      const codeId = Number(req.params.id);
+      const codeId = parsePositiveIntId(req.params.id);
       const { paymentReference } = req.body as { paymentReference?: string };
       if (
-        !Number.isInteger(codeId) ||
-        !paymentReference?.trim() ||
+        codeId === null ||
+        typeof paymentReference !== 'string' ||
+        !paymentReference.trim() ||
         paymentReference.trim().length > 160
       ) {
         return res.status(400).json({ error: 'Valid payment confirmation reference is required.' });
@@ -774,8 +1008,12 @@ app.post(
       const dashboard = await getUserDashboardData(dbUser.id);
       res.json({ code: result.code, dashboard });
     } catch (error) {
-      console.error('POST /api/compliance-codes/:id/submit-payment failed:', error);
-      res.status(500).json({ error: 'Failed to submit clearance payment reference.' });
+      handleRouteError(
+        res,
+        error,
+        'POST /api/compliance-codes/:id/submit-payment failed:',
+        'Failed to submit clearance payment reference.'
+      );
     }
   }
 );
@@ -784,15 +1022,21 @@ app.post('/api/support', requireAuth, requireUserSession, async (req: AuthReques
   try {
     const dbUser = await resolveAuthenticatedClient(req);
     const { subject, message } = req.body as { subject: string; message: string };
-    if (!subject?.trim() || !message?.trim()) {
-      return res.status(400).json({ error: 'Subject and message are required.' });
+    if (
+      typeof subject !== 'string' ||
+      typeof message !== 'string' ||
+      !subject.trim() ||
+      !message.trim() ||
+      subject.trim().length > 160 ||
+      message.trim().length > 2000
+    ) {
+      return res.status(400).json({ error: 'Valid subject and message are required.' });
     }
     const ticket = await createSupportTicket(dbUser.id, subject.trim(), message.trim());
     const dashboard = await getUserDashboardData(dbUser.id);
     res.json({ ticket, dashboard });
   } catch (error) {
-    console.error('POST /api/support failed:', error);
-    res.status(500).json({ error: 'Failed to send support message.' });
+    handleRouteError(res, error, 'POST /api/support failed:', 'Failed to send support message.');
   }
 });
 
@@ -845,12 +1089,24 @@ app.post('/api/admin/users', requireAuth, requireAdminSession, async (req, res) 
       preferredLanguage?: LanguageCode;
       initialBalance?: number;
     };
-    if (!email?.trim() || !fullName?.trim()) {
-      return res.status(400).json({ error: 'Email and full name are required.' });
+    if (
+      typeof email !== 'string' ||
+      !email.trim() ||
+      email.trim().length > 190 ||
+      typeof fullName !== 'string' ||
+      !fullName.trim() ||
+      fullName.trim().length > 120
+    ) {
+      return res.status(400).json({ error: 'Valid email and full name are required.' });
     }
-    if (!password || password.length < 8) {
-      return res.status(400).json({ error: 'Client password must be at least 8 characters.' });
+    if (!password || typeof password !== 'string' || password.length < 8 || password.length > 128) {
+      return res.status(400).json({ error: 'Client password must be between 8 and 128 characters.' });
     }
+    const safeInitialBalance =
+      initialBalance === undefined || initialBalance === null || initialBalance === ('' as unknown)
+        ? 0
+        : (parsePositiveFiniteAmount(initialBalance) ?? 0);
+
     const result = await adminCreateUserAccount({
       email,
       password,
@@ -868,9 +1124,7 @@ app.post('/api/admin/users', requireAuth, requireAdminSession, async (req, res) 
         accountType && ACCOUNT_TYPES.includes(accountType) ? accountType : 'Private Checking',
       preferredCurrency: isValidCurrency(preferredCurrency) ? preferredCurrency : 'USD',
       preferredLanguage: isValidLanguage(preferredLanguage) ? preferredLanguage : 'en',
-      initialBalance: Number.isFinite(Number(initialBalance))
-        ? Math.max(0, Number(initialBalance))
-        : 0,
+      initialBalance: safeInitialBalance,
     });
     if (!result.ok) {
       return res.status(400).json({ error: result.error });
@@ -885,12 +1139,18 @@ app.post('/api/admin/users', requireAuth, requireAdminSession, async (req, res) 
 
 app.patch('/api/admin/users/:id/status', requireAuth, requireAdminSession, async (req, res) => {
   try {
-    const userId = Number(req.params.id);
+    const userId = parsePositiveIntId(req.params.id);
+    if (userId === null) {
+      return res.status(400).json({ error: 'Invalid user identifier.' });
+    }
     const { status } = req.body as { status: UserStatus };
     if (status !== 'active' && status !== 'suspended' && status !== 'blocked') {
       return res.status(400).json({ error: 'Invalid status.' });
     }
     const updated = await adminUpdateUserStatus(userId, status);
+    if (!updated) {
+      return res.status(404).json({ error: 'User account not found.' });
+    }
     const overview = await getAdminOverviewData();
     res.json({ user: updated, overview });
   } catch (error) {
@@ -901,17 +1161,21 @@ app.patch('/api/admin/users/:id/status', requireAuth, requireAdminSession, async
 
 app.post('/api/admin/users/:id/balance', requireAuth, requireAdminSession, async (req, res) => {
   try {
-    const userId = Number(req.params.id);
+    const userId = parsePositiveIntId(req.params.id);
+    if (userId === null) {
+      return res.status(400).json({ error: 'Invalid user identifier.' });
+    }
     const { action, currency, amount, note } = req.body as {
       action: 'credit' | 'debit';
       currency: CurrencyCode;
       amount: number;
       note?: string;
     };
+    const validAmount = parsePositiveFiniteAmount(amount);
     if (
       (action !== 'credit' && action !== 'debit') ||
       !isValidCurrency(currency) ||
-      Number(amount) <= 0
+      validAmount === null
     ) {
       return res.status(400).json({ error: 'Valid action, currency, and positive amount required.' });
     }
@@ -921,8 +1185,8 @@ app.post('/api/admin/users/:id/balance', requireAuth, requireAdminSession, async
         userId,
         action,
         currency,
-        amount: Number(amount),
-        note,
+        amount: validAmount,
+        note: cleanOptionalText(note, 240),
       },
       ratesData.rates
     );
@@ -943,7 +1207,10 @@ app.patch(
   requireAdminSession,
   async (req, res) => {
     try {
-      const userId = Number(req.params.id);
+      const userId = parsePositiveIntId(req.params.id);
+      if (userId === null) {
+        return res.status(400).json({ error: 'Invalid user identifier.' });
+      }
       const { requireTaxCode, requireCotCode, requireImfCode } = req.body as {
         requireTaxCode?: boolean;
         requireCotCode?: boolean;
@@ -954,6 +1221,9 @@ app.patch(
         ...(typeof requireCotCode === 'boolean' ? { requireCotCode } : {}),
         ...(typeof requireImfCode === 'boolean' ? { requireImfCode } : {}),
       });
+      if (!updated) {
+        return res.status(404).json({ error: 'User account not found.' });
+      }
       const overview = await getAdminOverviewData();
       res.json({ user: updated, overview });
     } catch (error) {
@@ -969,7 +1239,10 @@ app.post(
   requireAdminSession,
   async (req, res) => {
     try {
-      const userId = Number(req.params.id);
+      const userId = parsePositiveIntId(req.params.id);
+      if (userId === null) {
+        return res.status(400).json({ error: 'Invalid user identifier.' });
+      }
       const {
         codeType,
         codeValue,
@@ -998,20 +1271,27 @@ app.post(
       if (!isValidCodeType(codeType)) {
         return res.status(400).json({ error: 'Invalid code type.' });
       }
+      const safeFee =
+        feeAmount !== undefined && Number(feeAmount) > 0
+          ? (parsePositiveFiniteAmount(feeAmount) ?? 0)
+          : 0;
       const created = await adminIssueComplianceCode({
         userId,
         codeType,
-        codeValue,
-        feeAmount,
+        codeValue: cleanOptionalText(codeValue, 40),
+        feeAmount: safeFee,
         feeCurrency: isValidCurrency(feeCurrency) ? feeCurrency : 'USD',
         paymentStatus: paymentStatus === 'unpaid' || paymentStatus === 'paid' ? paymentStatus : 'paid',
-        paymentBankName,
-        paymentAccountName,
-        paymentAccountNumber,
-        paymentRoutingInfo,
-        paymentInstructions,
-        note,
+        paymentBankName: cleanOptionalText(paymentBankName, 120),
+        paymentAccountName: cleanOptionalText(paymentAccountName, 120),
+        paymentAccountNumber: cleanOptionalText(paymentAccountNumber, 80),
+        paymentRoutingInfo: cleanOptionalText(paymentRoutingInfo, 120),
+        paymentInstructions: cleanOptionalText(paymentInstructions, 500),
+        note: cleanOptionalText(note, 240),
       });
+      if (!created) {
+        return res.status(404).json({ error: 'User account not found.' });
+      }
       const overview = await getAdminOverviewData();
       res.json({ code: created, overview });
     } catch (error) {
@@ -1051,32 +1331,37 @@ app.post('/api/admin/compliance-charges', requireAuth, requireAdminSession, asyn
       note?: string;
     };
 
+    const parsedTargetUserId = targetUserId === 'all' ? 'all' : parsePositiveIntId(targetUserId);
+
     let normalizedCharges: ComplianceChargeSpec[] = [];
     if (Array.isArray(charges) && charges.length > 0) {
       normalizedCharges = charges
         .filter((c) => isValidCodeType(c?.codeType))
         .map((c) => ({
           codeType: c.codeType,
-          feeAmount: Math.max(0, Number(c.feeAmount) || 0),
-          note: c.note?.trim(),
+          feeAmount: parsePositiveFiniteAmount(c.feeAmount) ?? 0,
+          note: cleanOptionalText(c.note, 240),
         }));
     } else if (Array.isArray(codeTypes) && codeTypes.length > 0) {
       normalizedCharges = codeTypes
         .filter((t): t is ComplianceCodeType => isValidCodeType(t))
         .map((t) => ({
           codeType: t,
-          feeAmount: Math.max(0, Number(feeAmount) || 0),
-          note: note?.trim(),
+          feeAmount: parsePositiveFiniteAmount(feeAmount) ?? 0,
+          note: cleanOptionalText(note, 240),
         }));
     }
 
     if (
-      (targetUserId !== 'all' && !Number.isInteger(Number(targetUserId))) ||
+      parsedTargetUserId === null ||
       normalizedCharges.length === 0 ||
       !isValidCurrency(feeCurrency) ||
-      !paymentBankName?.trim() ||
-      !paymentAccountName?.trim() ||
-      !paymentAccountNumber?.trim()
+      typeof paymentBankName !== 'string' ||
+      !paymentBankName.trim() ||
+      typeof paymentAccountName !== 'string' ||
+      !paymentAccountName.trim() ||
+      typeof paymentAccountNumber !== 'string' ||
+      !paymentAccountNumber.trim()
     ) {
       return res.status(400).json({
         error:
@@ -1085,16 +1370,16 @@ app.post('/api/admin/compliance-charges', requireAuth, requireAdminSession, asyn
     }
 
     const result = await adminChargeComplianceCodes({
-      targetUserId: targetUserId === 'all' ? 'all' : Number(targetUserId),
+      targetUserId: parsedTargetUserId,
       charges: normalizedCharges,
       feeCurrency,
       paymentStatus: paymentStatus === 'paid' ? 'paid' : 'unpaid',
-      paymentBankName,
-      paymentAccountName,
-      paymentAccountNumber,
-      paymentRoutingInfo,
-      paymentInstructions,
-      note,
+      paymentBankName: paymentBankName.trim().slice(0, 120),
+      paymentAccountName: paymentAccountName.trim().slice(0, 120),
+      paymentAccountNumber: paymentAccountNumber.trim().slice(0, 80),
+      paymentRoutingInfo: cleanOptionalText(paymentRoutingInfo, 120),
+      paymentInstructions: cleanOptionalText(paymentInstructions, 500),
+      note: cleanOptionalText(note, 240),
     });
     if (!result.ok) {
       return res.status(400).json({ error: result.error });
@@ -1113,7 +1398,10 @@ app.patch(
   requireAdminSession,
   async (req, res) => {
     try {
-      const codeId = Number(req.params.id);
+      const codeId = parsePositiveIntId(req.params.id);
+      if (codeId === null) {
+        return res.status(400).json({ error: 'Invalid clearance code identifier.' });
+      }
       const { decision } = req.body as { decision: 'paid' | 'unpaid' };
       if (decision !== 'paid' && decision !== 'unpaid') {
         return res.status(400).json({ error: 'Decision must be paid or unpaid.' });
@@ -1133,7 +1421,10 @@ app.patch(
 
 app.patch('/api/admin/loans/:id', requireAuth, requireAdminSession, async (req, res) => {
   try {
-    const loanId = Number(req.params.id);
+    const loanId = parsePositiveIntId(req.params.id);
+    if (loanId === null) {
+      return res.status(400).json({ error: 'Invalid loan identifier.' });
+    }
     const { decision } = req.body as { decision: 'approved' | 'rejected' };
     if (decision !== 'approved' && decision !== 'rejected') {
       return res.status(400).json({ error: 'Decision must be approved or rejected.' });
@@ -1153,7 +1444,10 @@ app.patch('/api/admin/loans/:id', requireAuth, requireAdminSession, async (req, 
 
 app.patch('/api/admin/transactions/:id', requireAuth, requireAdminSession, async (req, res) => {
   try {
-    const txId = Number(req.params.id);
+    const txId = parsePositiveIntId(req.params.id);
+    if (txId === null) {
+      return res.status(400).json({ error: 'Invalid transaction identifier.' });
+    }
     const { decision } = req.body as { decision: 'completed' | 'rejected' };
     if (decision !== 'completed' && decision !== 'rejected') {
       return res.status(400).json({ error: 'Decision must be completed or rejected.' });
@@ -1173,12 +1467,18 @@ app.patch('/api/admin/transactions/:id', requireAuth, requireAdminSession, async
 
 app.post('/api/admin/support/:id/reply', requireAuth, requireAdminSession, async (req, res) => {
   try {
-    const ticketId = Number(req.params.id);
+    const ticketId = parsePositiveIntId(req.params.id);
+    if (ticketId === null) {
+      return res.status(400).json({ error: 'Invalid support ticket identifier.' });
+    }
     const { reply } = req.body as { reply: string };
-    if (!reply?.trim()) {
-      return res.status(400).json({ error: 'Reply text is required.' });
+    if (typeof reply !== 'string' || !reply.trim() || reply.trim().length > 2000) {
+      return res.status(400).json({ error: 'Valid reply text is required.' });
     }
     const updated = await adminReplySupportMessage(ticketId, reply);
+    if (!updated) {
+      return res.status(404).json({ error: 'Support ticket not found.' });
+    }
     const overview = await getAdminOverviewData();
     res.json({ ticket: updated, overview });
   } catch (error) {
@@ -1194,17 +1494,22 @@ app.post('/api/admin/messages', requireAuth, requireAdminSession, async (req, re
       subject?: string;
       message?: string;
     };
+    const parsedTargetUserId = targetUserId === 'all' ? 'all' : parsePositiveIntId(targetUserId);
     if (
-      (targetUserId !== 'all' && !Number.isInteger(Number(targetUserId))) ||
-      !subject?.trim() ||
-      !message?.trim()
+      parsedTargetUserId === null ||
+      typeof subject !== 'string' ||
+      typeof message !== 'string' ||
+      !subject.trim() ||
+      !message.trim() ||
+      subject.trim().length > 160 ||
+      message.trim().length > 2000
     ) {
       return res
         .status(400)
-        .json({ error: 'Target client(s), subject, and message content are required.' });
+        .json({ error: 'Target client(s), valid subject, and message content are required.' });
     }
     const result = await adminSendMessage({
-      targetUserId: targetUserId === 'all' ? 'all' : Number(targetUserId),
+      targetUserId: parsedTargetUserId,
       subject: subject.trim(),
       message: message.trim(),
     });

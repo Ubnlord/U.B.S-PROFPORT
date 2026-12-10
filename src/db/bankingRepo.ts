@@ -23,6 +23,7 @@ import {
   getExchangeRateRatio,
   getUserActiveCurrencyBalance,
   maskUnpaidComplianceCode,
+  parsePositiveFiniteAmount,
   validateSingleClearanceCode,
   validateTransferRequest,
 } from '../utils/bankingEngine.ts';
@@ -87,6 +88,12 @@ export async function authenticateClientUser(email: string, password: string) {
     }
     if (!verifyPassword(password, row.passwordHash)) {
       return { ok: false as const, error: 'Invalid email address or password.' };
+    }
+    if (row.status === 'blocked') {
+      return {
+        ok: false as const,
+        error: 'This account has been blocked. Please contact compliance support.',
+      };
     }
     return { ok: true as const, user: serializeUser(row) };
   } catch (error) {
@@ -153,7 +160,12 @@ export async function updateUserPreferences(
 ) {
   try {
     return await db.transaction(async (tx) => {
-      const [existing] = await tx.select().from(users).where(eq(users.id, userId)).limit(1);
+      const [existing] = await tx
+        .select()
+        .from(users)
+        .where(eq(users.id, userId))
+        .for('update')
+        .limit(1);
       if (!existing) throw new Error('User not found');
 
       const patch: Partial<typeof users.$inferInsert> = {};
@@ -214,7 +226,12 @@ export async function switchUserCurrency(
 ) {
   try {
     return await db.transaction(async (tx) => {
-      const [existing] = await tx.select().from(users).where(eq(users.id, userId)).limit(1);
+      const [existing] = await tx
+        .select()
+        .from(users)
+        .where(eq(users.id, userId))
+        .for('update')
+        .limit(1);
       if (!existing) {
         return { ok: false as const, error: 'Account not found.' };
       }
@@ -295,7 +312,12 @@ export async function updateUserProfile(
 ) {
   try {
     return await db.transaction(async (tx) => {
-      const [existing] = await tx.select().from(users).where(eq(users.id, userId)).limit(1);
+      const [existing] = await tx
+        .select()
+        .from(users)
+        .where(eq(users.id, userId))
+        .for('update')
+        .limit(1);
       if (!existing) throw new Error('Account not found');
 
       const patch: Partial<typeof users.$inferInsert> = {};
@@ -484,8 +506,18 @@ export async function executeUserTransfer(
         .select()
         .from(users)
         .where(eq(users.id, params.userId))
+        .for('update')
         .limit(1);
       if (!user) throw new Error('Account not found');
+
+      const validAmount = parsePositiveFiniteAmount(params.amount);
+      if (validAmount === null) {
+        return {
+          ok: false as const,
+          error: 'Transfer amount must be a finite number greater than zero.',
+          missingCodeTypes: [] as ComplianceCodeType[],
+        };
+      }
 
       const active = getUserActiveCurrencyBalance(
         {
@@ -500,15 +532,16 @@ export async function executeUserTransfer(
       const debitCurrency = active.currency;
       const debitAmount =
         params.currency === debitCurrency
-          ? params.amount
-          : convertCurrency(params.amount, params.currency, debitCurrency, rates);
+          ? validAmount
+          : convertCurrency(validAmount, params.currency, debitCurrency, rates);
 
       const normalizedBalances = buildSingleCurrencyBalances(debitCurrency, active.balance);
 
       const activeCodes = await tx
         .select()
         .from(complianceCodes)
-        .where(eq(complianceCodes.userId, params.userId));
+        .where(eq(complianceCodes.userId, params.userId))
+        .for('update');
 
       const check = validateTransferRequest({
         transferMode: params.mode,
@@ -558,22 +591,24 @@ export async function executeUserTransfer(
         })
         .where(eq(users.id, user.id));
 
-      // Mark provided active paid clearance codes as used
-      for (const type of ['COT', 'TAX', 'IMF'] as ComplianceCodeType[]) {
-        const provided = params.providedCodes?.[type]?.trim().toUpperCase();
-        if (provided) {
-          const matched = activeCodes.find(
-            (c) =>
-              c.codeType === type &&
-              c.isActive &&
-              (c.paymentStatus || 'paid') === 'paid' &&
-              c.codeValue.trim().toUpperCase() === provided
-          );
-          if (matched) {
-            await tx
-              .update(complianceCodes)
-              .set({ isActive: false, usedAt: new Date() })
-              .where(eq(complianceCodes.id, matched.id));
+      // Mark provided active paid clearance codes as used for wire transfers only
+      if (params.mode === 'wire_transfer') {
+        for (const type of ['COT', 'TAX', 'IMF'] as ComplianceCodeType[]) {
+          const provided = params.providedCodes?.[type]?.trim().toUpperCase();
+          if (provided) {
+            const matched = activeCodes.find(
+              (c) =>
+                c.codeType === type &&
+                c.isActive &&
+                (c.paymentStatus || 'paid') === 'paid' &&
+                c.codeValue.trim().toUpperCase() === provided
+            );
+            if (matched) {
+              await tx
+                .update(complianceCodes)
+                .set({ isActive: false, usedAt: new Date() })
+                .where(eq(complianceCodes.id, matched.id));
+            }
           }
         }
       }
@@ -665,6 +700,7 @@ export async function createDepositOrWithdrawalRequest(
     currency: CurrencyCode;
     amount: number;
     description: string;
+    cardMaskLabel?: string;
   },
   rates: Record<CurrencyCode, number> = DEFAULT_RATES
 ) {
@@ -674,8 +710,9 @@ export async function createDepositOrWithdrawalRequest(
     if (user.status !== 'active') {
       return { ok: false as const, error: `Account is ${user.status}. Action not allowed.` };
     }
-    if (params.amount <= 0) {
-      return { ok: false as const, error: 'Amount must be greater than zero.' };
+    const validAmount = parsePositiveFiniteAmount(params.amount);
+    if (validAmount === null) {
+      return { ok: false as const, error: 'Amount must be a finite number greater than zero.' };
     }
     const active = getUserActiveCurrencyBalance(
       {
@@ -689,12 +726,21 @@ export async function createDepositOrWithdrawalRequest(
     );
     const convertedAmount =
       params.currency === active.currency
-        ? params.amount
-        : convertCurrency(params.amount, params.currency, active.currency, rates);
+        ? validAmount
+        : convertCurrency(validAmount, params.currency, active.currency, rates);
 
+    if (!Number.isFinite(convertedAmount) || convertedAmount <= 0) {
+      return { ok: false as const, error: 'Invalid converted transaction amount.' };
+    }
     if (params.type === 'withdrawal' && convertedAmount > active.balance) {
       return { ok: false as const, error: `Insufficient ${active.currency} balance.` };
     }
+
+    const baseDescription = params.description || `${params.type} request`;
+    const safeDescription =
+      params.type === 'deposit' && params.cardMaskLabel
+        ? `${baseDescription} (${params.cardMaskLabel})`
+        : baseDescription;
 
     const [txRecord] = await db
       .insert(transactions)
@@ -704,7 +750,7 @@ export async function createDepositOrWithdrawalRequest(
         type: params.type,
         currency: active.currency,
         amount: convertedAmount,
-        description: params.description || `${params.type} request`,
+        description: safeDescription,
         status: 'pending',
       })
       .returning();
@@ -723,15 +769,26 @@ export async function payUserBill(
     billReference: string;
     currency: CurrencyCode;
     amount: number;
+    cardMaskLabel?: string;
   },
   rates: Record<CurrencyCode, number> = DEFAULT_RATES
 ) {
   try {
     return await db.transaction(async (tx) => {
-      const [user] = await tx.select().from(users).where(eq(users.id, params.userId)).limit(1);
+      const [user] = await tx
+        .select()
+        .from(users)
+        .where(eq(users.id, params.userId))
+        .for('update')
+        .limit(1);
       if (!user) throw new Error('Account not found');
       if (user.status !== 'active') {
         return { ok: false as const, error: `Account is ${user.status}.` };
+      }
+
+      const validAmount = parsePositiveFiniteAmount(params.amount);
+      if (validAmount === null) {
+        return { ok: false as const, error: 'Payment amount must be a valid positive number.' };
       }
 
       const active = getUserActiveCurrencyBalance(
@@ -746,10 +803,10 @@ export async function payUserBill(
       );
       const debitAmount =
         params.currency === active.currency
-          ? params.amount
-          : convertCurrency(params.amount, params.currency, active.currency, rates);
+          ? validAmount
+          : convertCurrency(validAmount, params.currency, active.currency, rates);
 
-      if (debitAmount <= 0 || debitAmount > active.balance) {
+      if (!Number.isFinite(debitAmount) || debitAmount <= 0 || debitAmount > active.balance) {
         return { ok: false as const, error: `Insufficient ${active.currency} balance.` };
       }
 
@@ -768,6 +825,7 @@ export async function payUserBill(
         })
         .where(eq(users.id, user.id));
 
+      const cardSuffix = params.cardMaskLabel ? ` · ${params.cardMaskLabel}` : '';
       const [record] = await tx
         .insert(transactions)
         .values({
@@ -778,7 +836,7 @@ export async function payUserBill(
           amount: debitAmount,
           recipientName: params.billerName,
           recipientAccount: params.billReference,
-          description: `Bill payment: ${params.billerName} (${params.billReference})`,
+          description: `Bill payment: ${params.billerName} (${params.billReference})${cardSuffix}`,
           status: 'completed',
         })
         .returning();
@@ -831,15 +889,26 @@ export async function createInvestmentPosition(
     currency: CurrencyCode;
     amount: number;
     apyPercent: number;
+    cardMaskLabel?: string;
   },
   rates: Record<CurrencyCode, number> = DEFAULT_RATES
 ) {
   try {
     return await db.transaction(async (tx) => {
-      const [user] = await tx.select().from(users).where(eq(users.id, params.userId)).limit(1);
+      const [user] = await tx
+        .select()
+        .from(users)
+        .where(eq(users.id, params.userId))
+        .for('update')
+        .limit(1);
       if (!user) throw new Error('Account not found');
       if (user.status !== 'active') {
         return { ok: false as const, error: `Account is ${user.status}.` };
+      }
+
+      const validAmount = parsePositiveFiniteAmount(params.amount);
+      if (validAmount === null) {
+        return { ok: false as const, error: 'Investment amount must be a valid positive number.' };
       }
 
       const active = getUserActiveCurrencyBalance(
@@ -854,10 +923,10 @@ export async function createInvestmentPosition(
       );
       const debitAmount =
         params.currency === active.currency
-          ? params.amount
-          : convertCurrency(params.amount, params.currency, active.currency, rates);
+          ? validAmount
+          : convertCurrency(validAmount, params.currency, active.currency, rates);
 
-      if (debitAmount <= 0 || debitAmount > active.balance) {
+      if (!Number.isFinite(debitAmount) || debitAmount <= 0 || debitAmount > active.balance) {
         return { ok: false as const, error: `Insufficient ${active.currency} balance.` };
       }
 
@@ -889,13 +958,14 @@ export async function createInvestmentPosition(
         })
         .returning();
 
+      const cardSuffix = params.cardMaskLabel ? ` (${params.cardMaskLabel})` : '';
       await tx.insert(transactions).values({
         userId: user.id,
         reference: generateReference('INV'),
         type: 'investment',
         currency: active.currency,
         amount: debitAmount,
-        description: `Capital allocation: ${params.planName}`,
+        description: `Capital allocation: ${params.planName}${cardSuffix}`,
         status: 'completed',
       });
 
@@ -918,11 +988,17 @@ export async function redeemInvestmentPosition(
         .select()
         .from(investments)
         .where(eq(investments.id, investmentId))
+        .for('update')
         .limit(1);
       if (!inv || inv.userId !== userId || inv.status !== 'active') {
         return { ok: false as const, error: 'Investment position not available.' };
       }
-      const [user] = await tx.select().from(users).where(eq(users.id, userId)).limit(1);
+      const [user] = await tx
+        .select()
+        .from(users)
+        .where(eq(users.id, userId))
+        .for('update')
+        .limit(1);
       if (!user) throw new Error('Account not found');
 
       const active = getUserActiveCurrencyBalance(
@@ -1185,8 +1261,17 @@ export async function adminAdjustUserBalance(
   rates: Record<CurrencyCode, number> = DEFAULT_RATES
 ) {
   try {
+    const validAmount = parsePositiveFiniteAmount(params.amount);
+    if (validAmount === null) {
+      return { ok: false as const, error: 'Adjustment amount must be a valid positive number.' };
+    }
     return await db.transaction(async (tx) => {
-      const [user] = await tx.select().from(users).where(eq(users.id, params.userId)).limit(1);
+      const [user] = await tx
+        .select()
+        .from(users)
+        .where(eq(users.id, params.userId))
+        .for('update')
+        .limit(1);
       if (!user) return { ok: false as const, error: 'User not found.' };
 
       const active = getUserActiveCurrencyBalance(
@@ -1201,9 +1286,12 @@ export async function adminAdjustUserBalance(
       );
       const adjustedAmount =
         params.currency === active.currency
-          ? params.amount
-          : convertCurrency(params.amount, params.currency, active.currency, rates);
+          ? validAmount
+          : convertCurrency(validAmount, params.currency, active.currency, rates);
 
+      if (!Number.isFinite(adjustedAmount) || adjustedAmount <= 0) {
+        return { ok: false as const, error: 'Invalid converted adjustment amount.' };
+      }
       if (params.action === 'debit' && adjustedAmount > active.balance) {
         return { ok: false as const, error: `Insufficient ${active.currency} balance to debit.` };
       }
@@ -1277,15 +1365,26 @@ export async function adminIssueComplianceCode(params: {
   note?: string;
 }) {
   try {
+    const [targetUser] = await db
+      .select({ id: users.id })
+      .from(users)
+      .where(eq(users.id, params.userId))
+      .limit(1);
+    if (!targetUser) {
+      return null;
+    }
+
     const codeValue = params.codeValue?.trim() || generateComplianceCodeValue(params.codeType);
     const paymentStatus = params.paymentStatus || 'paid';
+    const rawFee = Number(params.feeAmount);
+    const safeFee = Number.isFinite(rawFee) ? Math.max(0, Math.round(rawFee * 100) / 100) : 0;
     const [created] = await db
       .insert(complianceCodes)
       .values({
         userId: params.userId,
         codeType: params.codeType,
         codeValue,
-        feeAmount: Number(params.feeAmount) || 0,
+        feeAmount: safeFee,
         feeCurrency: params.feeCurrency || 'USD',
         paymentStatus,
         paymentBankName: params.paymentBankName?.trim() || null,
@@ -1307,6 +1406,18 @@ export async function adminIssueComplianceCode(params: {
           : { requireImfCode: true };
 
     await db.update(users).set(flagPatch).where(eq(users.id, params.userId));
+
+    if (paymentStatus === 'paid') {
+      const now = new Date();
+      await db.insert(supportMessages).values({
+        userId: params.userId,
+        senderRole: 'admin',
+        subject: `${params.codeType} Wire Clearance Code Delivered`,
+        message: `Your ${params.codeType} wire clearance code is ready in your account: ${codeValue}`,
+        status: 'replied',
+        repliedAt: now,
+      });
+    }
     return created;
   } catch (error) {
     console.error('Database error in adminIssueComplianceCode:', error);
@@ -1371,6 +1482,24 @@ export async function adminChargeComplianceCodes(params: {
       if (Object.keys(flagPatch).length > 0) {
         await db.update(users).set(flagPatch).where(eq(users.id, target.id));
       }
+
+      if (params.paymentStatus === 'paid') {
+        const userCodes = createdCodes.filter((c) => c.userId === target.id);
+        if (userCodes.length > 0) {
+          const summaryLines = userCodes
+            .map((c) => `${c.codeType}: ${c.codeValue}`)
+            .join(' | ');
+          const now = new Date();
+          await db.insert(supportMessages).values({
+            userId: target.id,
+            senderRole: 'admin',
+            subject: 'Wire Clearance Codes Delivered to Your Account',
+            message: `Your cleared wire verification credentials are now active in your account: ${summaryLines}`,
+            status: 'replied',
+            repliedAt: now,
+          });
+        }
+      }
     }
 
     return { ok: true as const, codes: createdCodes };
@@ -1433,6 +1562,18 @@ export async function adminConfirmCompliancePayment(
       })
       .where(eq(complianceCodes.id, codeId))
       .returning();
+
+    if (decision === 'paid' && updated) {
+      const now = new Date();
+      await db.insert(supportMessages).values({
+        userId: updated.userId,
+        senderRole: 'admin',
+        subject: `${updated.codeType} Clearance Code Unlocked`,
+        message: `Your ${updated.codeType} clearance code has been verified and delivered to your account: ${updated.codeValue}`,
+        status: 'replied',
+        repliedAt: now,
+      });
+    }
     return { ok: true as const, code: updated };
   } catch (error) {
     console.error('Database error in adminConfirmCompliancePayment:', error);
@@ -1447,7 +1588,12 @@ export async function adminProcessLoan(
 ) {
   try {
     return await db.transaction(async (tx) => {
-      const [loan] = await tx.select().from(loans).where(eq(loans.id, loanId)).limit(1);
+      const [loan] = await tx
+        .select()
+        .from(loans)
+        .where(eq(loans.id, loanId))
+        .for('update')
+        .limit(1);
       if (!loan || loan.status !== 'pending') {
         return { ok: false as const, error: 'Loan is not pending.' };
       }
@@ -1459,7 +1605,12 @@ export async function adminProcessLoan(
         .returning();
 
       if (decision === 'approved') {
-        const [user] = await tx.select().from(users).where(eq(users.id, loan.userId)).limit(1);
+        const [user] = await tx
+          .select()
+          .from(users)
+          .where(eq(users.id, loan.userId))
+          .for('update')
+          .limit(1);
         if (user) {
           const active = getUserActiveCurrencyBalance(
             {
@@ -1522,13 +1673,19 @@ export async function adminProcessPendingTransaction(
         .select()
         .from(transactions)
         .where(eq(transactions.id, txId))
+        .for('update')
         .limit(1);
       if (!record || record.status !== 'pending') {
         return { ok: false as const, error: 'Transaction is not pending.' };
       }
 
       if (decision === 'completed') {
-        const [user] = await tx.select().from(users).where(eq(users.id, record.userId)).limit(1);
+        const [user] = await tx
+          .select()
+          .from(users)
+          .where(eq(users.id, record.userId))
+          .for('update')
+          .limit(1);
         if (!user) return { ok: false as const, error: 'Account not found.' };
 
         const active = getUserActiveCurrencyBalance(
@@ -1607,7 +1764,7 @@ export async function adminReplySupportMessage(ticketId: number, replyText: stri
       })
       .where(eq(supportMessages.id, ticketId))
       .returning();
-    return updated;
+    return updated ?? null;
   } catch (error) {
     console.error('Database error in adminReplySupportMessage:', error);
     throw new Error('Failed to send support reply.', { cause: error });

@@ -134,7 +134,14 @@ try {
 const INCLUDES_AUTH_PHP = `<?php
 // includes/auth.php
 declare(strict_types=1);
-session_start();
+if (session_status() === PHP_SESSION_NONE) {
+    session_set_cookie_params([
+        'httponly' => true,
+        'samesite' => 'Lax',
+        'secure' => (!empty($_SERVER['HTTPS']) && $_SERVER['HTTPS'] !== 'off'),
+    ]);
+    session_start();
+}
 
 function current_user(PDO $pdo): ?array {
     if (empty($_SESSION['user_id'])) {
@@ -147,7 +154,9 @@ function current_user(PDO $pdo): ?array {
 
 function require_login(PDO $pdo): array {
     $user = current_user($pdo);
-    if (!$user) {
+    if (!$user || ($user['status'] ?? '') === 'blocked') {
+        $_SESSION = [];
+        session_destroy();
         header('Location: index.php');
         exit;
     }
@@ -216,6 +225,7 @@ declare(strict_types=1);
 require_once __DIR__ . '/../config/db.php';
 require_once __DIR__ . '/../includes/auth.php';
 
+header('Content-Type: application/json');
 $user = require_login($pdo);
 verify_csrf();
 
@@ -231,37 +241,49 @@ if (!isset($allowedCurrencies[$currency])) {
     exit(json_encode(['error' => 'Unsupported currency']));
 }
 
-$amount = (float)($_POST['amount'] ?? 0);
-$balCol = $allowedCurrencies[$currency];
-if ($amount <= 0 || $amount > (float)$user[$balCol]) {
+$amount = filter_var($_POST['amount'] ?? null, FILTER_VALIDATE_FLOAT);
+if ($amount === false || !is_finite($amount) || $amount <= 0) {
     http_response_code(400);
-    exit(json_encode(['error' => 'Insufficient balance']));
+    exit(json_encode(['error' => 'Valid positive transfer amount required']));
 }
 
-// Verify required TAX / COT / IMF codes
-foreach (['TAX' => 'require_tax_code', 'COT' => 'require_cot_code', 'IMF' => 'require_imf_code'] as $type => $flagCol) {
-    if ((int)$user[$flagCol] === 1) {
-        $provided = trim((string)($_POST['code_' . strtolower($type)] ?? ''));
-        $stmt = $pdo->prepare('SELECT id FROM compliance_codes WHERE user_id = ? AND code_type = ? AND UPPER(code_value) = UPPER(?) AND is_active = 1 LIMIT 1');
-        $stmt->execute([$user['id'], $type, $provided]);
-        $match = $stmt->fetch();
-        if (!$match) {
-            http_response_code(400);
-            exit(json_encode(['error' => "Valid $type code required."]));
-        }
-        $pdo->prepare('UPDATE compliance_codes SET is_active = 0, used_at = NOW() WHERE id = ?')->execute([$match['id']]);
-    }
-}
-
+$balCol = $allowedCurrencies[$currency];
 $pdo->beginTransaction();
 try {
+    $lockUserStmt = $pdo->prepare("SELECT * FROM users WHERE id = ? FOR UPDATE");
+    $lockUserStmt->execute([$user['id']]);
+    $lockedUser = $lockUserStmt->fetch();
+    if (!$lockedUser || $amount > (float)$lockedUser[$balCol]) {
+        $pdo->rollBack();
+        http_response_code(400);
+        exit(json_encode(['error' => 'Insufficient balance']));
+    }
+
+    $transferMode = ($_POST['mode'] ?? '') === 'internal' ? 'internal_transfer' : 'wire_transfer';
+    if ($transferMode === 'wire_transfer') {
+        foreach (['TAX' => 'require_tax_code', 'COT' => 'require_cot_code', 'IMF' => 'require_imf_code'] as $type => $flagCol) {
+            if ((int)$lockedUser[$flagCol] === 1) {
+                $provided = trim((string)($_POST['code_' . strtolower($type)] ?? ''));
+                $stmt = $pdo->prepare("SELECT id FROM compliance_codes WHERE user_id = ? AND code_type = ? AND UPPER(code_value) = UPPER(?) AND is_active = 1 FOR UPDATE");
+                $stmt->execute([$user['id'], $type, $provided]);
+                $match = $stmt->fetch();
+                if (!$match) {
+                    $pdo->rollBack();
+                    http_response_code(400);
+                    exit(json_encode(['error' => "Valid $type code required."]));
+                }
+                $pdo->prepare('UPDATE compliance_codes SET is_active = 0, used_at = NOW() WHERE id = ?')->execute([$match['id']]);
+            }
+        }
+    }
+
     $pdo->prepare("UPDATE users SET $balCol = $balCol - ? WHERE id = ?")->execute([$amount, $user['id']]);
     $ref = 'WIR-' . strtoupper(bin2hex(random_bytes(4)));
     $pdo->prepare('INSERT INTO transactions (user_id, reference, type, currency, amount, recipient_name, recipient_account, bank_name, description, status) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
         ->execute([
             $user['id'],
             $ref,
-            $_POST['mode'] === 'internal' ? 'internal_transfer' : 'wire_transfer',
+            $transferMode,
             $currency,
             $amount,
             trim((string)($_POST['recipient_name'] ?? '')),
@@ -285,6 +307,11 @@ declare(strict_types=1);
 require_once __DIR__ . '/../config/db.php';
 require_once __DIR__ . '/../includes/auth.php';
 
+if ($_SERVER['REQUEST_METHOD'] !== 'POST') {
+    http_response_code(405);
+    exit('Method not allowed.');
+}
+
 $admin = require_admin($pdo);
 verify_csrf();
 
@@ -293,10 +320,12 @@ $targetUserId = (int)($_POST['user_id'] ?? 0);
 
 switch ($action) {
     case 'set_status':
+        if ($targetUserId <= 0) { http_response_code(400); exit('Invalid user ID.'); }
         $status = in_array($_POST['status'] ?? '', ['active', 'suspended', 'blocked'], true) ? $_POST['status'] : 'active';
         $pdo->prepare('UPDATE users SET status = ? WHERE id = ?')->execute([$status, $targetUserId]);
         break;
     case 'issue_code':
+        if ($targetUserId <= 0) { http_response_code(400); exit('Invalid user ID.'); }
         $codeType = in_array($_POST['code_type'] ?? '', ['TAX', 'COT', 'IMF'], true) ? $_POST['code_type'] : 'TAX';
         $codeVal = trim((string)($_POST['code_value'] ?? ($codeType . '-' . random_int(100000, 999999))));
         $pdo->prepare('INSERT INTO compliance_codes (user_id, code_type, code_value, is_active) VALUES (?, ?, ?, 1)')
@@ -307,6 +336,7 @@ switch ($action) {
     case 'reply_support':
         $ticketId = (int)($_POST['ticket_id'] ?? 0);
         $reply = trim((string)($_POST['reply'] ?? ''));
+        if ($ticketId <= 0 || $reply === '') { http_response_code(400); exit('Invalid ticket or empty reply.'); }
         $pdo->prepare("UPDATE support_messages SET admin_reply = ?, status = 'replied', replied_at = NOW() WHERE id = ?")
             ->execute([$reply, $ticketId]);
         break;
@@ -355,12 +385,12 @@ $cardList = $cards->fetchAll();
   <title>UBS-PROFORT | Client Dashboard</title>
 </head>
 <body>
-  <h1>Welcome, <?= htmlspecialchars($user['full_name']) ?></h1>
-  <p>Account: <?= htmlspecialchars($user['account_number']) ?> | Status: <?= htmlspecialchars($user['status']) ?></p>
+  <h1>Welcome, <?= htmlspecialchars($user['full_name'], ENT_QUOTES, 'UTF-8') ?></h1>
+  <p>Account: <?= htmlspecialchars($user['account_number'], ENT_QUOTES, 'UTF-8') ?> | Status: <?= htmlspecialchars($user['status'], ENT_QUOTES, 'UTF-8') ?></p>
   <h2>Cards (Debit, Credit & ATM)</h2>
   <ul>
     <?php foreach ($cardList as $c): ?>
-      <li><?= htmlspecialchars(strtoupper($c['card_type'])) ?>: <?= htmlspecialchars($c['card_number']) ?> (Exp <?= htmlspecialchars($c['expiry_date']) ?>, CVV <?= htmlspecialchars($c['cvv']) ?>)</li>
+      <li><?= htmlspecialchars(strtoupper($c['card_type']), ENT_QUOTES, 'UTF-8') ?>: <?= htmlspecialchars($c['card_number'], ENT_QUOTES, 'UTF-8') ?> (Exp <?= htmlspecialchars($c['expiry_date'], ENT_QUOTES, 'UTF-8') ?>, CVV <?= htmlspecialchars($c['cvv'], ENT_QUOTES, 'UTF-8') ?>)</li>
     <?php endforeach; ?>
   </ul>
 </body>
@@ -384,10 +414,10 @@ $users = $pdo->query('SELECT id, full_name, email, status, account_number, balan
     <tr><th>Name</th><th>Email</th><th>Account</th><th>Status</th><th>USD Balance</th></tr>
     <?php foreach ($users as $u): ?>
       <tr>
-        <td><?= htmlspecialchars($u['full_name']) ?></td>
-        <td><?= htmlspecialchars($u['email']) ?></td>
-        <td><?= htmlspecialchars($u['account_number']) ?></td>
-        <td><?= htmlspecialchars($u['status']) ?></td>
+        <td><?= htmlspecialchars($u['full_name'], ENT_QUOTES, 'UTF-8') ?></td>
+        <td><?= htmlspecialchars($u['email'], ENT_QUOTES, 'UTF-8') ?></td>
+        <td><?= htmlspecialchars($u['account_number'], ENT_QUOTES, 'UTF-8') ?></td>
+        <td><?= htmlspecialchars($u['status'], ENT_QUOTES, 'UTF-8') ?></td>
         <td>$<?= number_format((float)$u['balance_usd'], 2) ?></td>
       </tr>
     <?php endforeach; ?>

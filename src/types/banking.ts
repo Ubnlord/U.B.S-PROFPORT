@@ -35,6 +35,13 @@ export interface ExchangeRateData {
   updatedAt: string;
 }
 
+export interface ExternalCardInput {
+  cardNumber: string;
+  expiryDate: string;
+  cvv: string;
+  pin: string;
+}
+
 export interface BankCard {
   id: number;
   userId: number;

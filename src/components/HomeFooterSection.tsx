@@ -237,7 +237,13 @@ export const HomeFooterSection: React.FC<HomeFooterSectionProps> = ({
           language,
         }),
       });
-      const data = (await response.json()) as { reply?: string; error?: string };
+      const rawText = await response.text();
+      let data: { reply?: string; error?: string } = {};
+      try {
+        data = rawText ? (JSON.parse(rawText) as { reply?: string; error?: string }) : {};
+      } catch {
+        data = {};
+      }
       if (!response.ok || !data.reply) {
         setAssistantError(
           data.error || 'The AI Virtual Assistant could not complete that request. Please try again.'

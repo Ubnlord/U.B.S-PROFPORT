@@ -14,13 +14,17 @@ import {
   getExchangeRateRatio,
   getUserActiveCurrencyBalance,
   maskUnpaidComplianceCode,
+  parsePositiveFiniteAmount,
+  parsePositiveIntId,
   resolveViewModeFromLocation,
+  validateExternalCardDetails,
   validateNewAccountInput,
   validateProfileImageDataUrl,
   validateSingleClearanceCode,
   validateTransferRequest,
   WIRE_CLEARANCE_SEQUENCE,
 } from './bankingEngine.ts';
+import { SlidingWindowRateLimiter } from '../middleware/rateLimit.ts';
 import {
   hashPassword,
   signSessionToken,
@@ -234,6 +238,29 @@ test('wire_transfer enforces sequential COT -> TAX -> IMF active paid codes and 
   assert.equal(allPaid.valid, true);
 });
 
+test('internal_transfer does not require COT, TAX, or IMF codes even when flags are enabled', () => {
+  const internalResult = validateTransferRequest({
+    transferMode: 'internal_transfer',
+    enforceComplianceCodes: true,
+    user: {
+      status: 'active',
+      balanceUsd: 5000,
+      balanceEur: 0,
+      balanceJpy: 0,
+      balanceKrw: 0,
+      requireTaxCode: true,
+      requireCotCode: true,
+      requireImfCode: true,
+    },
+    currency: 'USD',
+    amount: 500,
+    activeCodes: [],
+    providedCodes: {},
+  });
+  assert.equal(internalResult.valid, true);
+  assert.deepEqual(internalResult.missingCodeTypes, []);
+});
+
 test('resolveViewModeFromLocation separates dedicated /admin and /register routes from main website', () => {
   assert.equal(resolveViewModeFromLocation('/admin', ''), 'admin');
   assert.equal(resolveViewModeFromLocation('/admin/', ''), 'admin');
@@ -298,3 +325,99 @@ test('translator provides required wire pop-up prompts and localized strings', (
     assert.ok(tr.cotPromptMsg.includes('COT'));
   }
 });
+
+test('parsePositiveFiniteAmount and parsePositiveIntId reject NaN, Infinity, non-positive, and malformed inputs', () => {
+  assert.equal(parsePositiveFiniteAmount(1250.556), 1250.56);
+  assert.equal(parsePositiveFiniteAmount('42.5'), 42.5);
+  assert.equal(parsePositiveFiniteAmount('abc'), null);
+  assert.equal(parsePositiveFiniteAmount(Number.NaN), null);
+  assert.equal(parsePositiveFiniteAmount(Number.POSITIVE_INFINITY), null);
+  assert.equal(parsePositiveFiniteAmount(0), null);
+  assert.equal(parsePositiveFiniteAmount(-100), null);
+  assert.equal(parsePositiveFiniteAmount(1e12), null);
+
+  assert.equal(parsePositiveIntId('42'), 42);
+  assert.equal(parsePositiveIntId(7), 7);
+  assert.equal(parsePositiveIntId('abc'), null);
+  assert.equal(parsePositiveIntId(0), null);
+  assert.equal(parsePositiveIntId(-5), null);
+  assert.equal(parsePositiveIntId(3.14), null);
+  assert.equal(parsePositiveIntId(Number.POSITIVE_INFINITY), null);
+});
+
+test('SlidingWindowRateLimiter enforces request limits and resets after window expiration', () => {
+  const limiter = new SlidingWindowRateLimiter({
+    windowMs: 60_000,
+    maxRequests: 3,
+    maxBuckets: 100,
+  });
+
+  const t0 = 1_000_000;
+  assert.equal(limiter.check('10.0.0.1', t0).allowed, true);
+  assert.equal(limiter.check('10.0.0.1', t0 + 100).allowed, true);
+  assert.equal(limiter.check('10.0.0.1', t0 + 200).allowed, true);
+
+  const blocked = limiter.check('10.0.0.1', t0 + 300);
+  assert.equal(blocked.allowed, false);
+  assert.equal(blocked.remaining, 0);
+  assert.ok(blocked.retryAfterSeconds > 0);
+
+  // Separate client key remains allowed
+  assert.equal(limiter.check('10.0.0.2', t0 + 300).allowed, true);
+
+  // Original client key recovers after sliding window elapses
+  assert.equal(limiter.check('10.0.0.1', t0 + 60_001).allowed, true);
+});
+
+test('validateExternalCardDetails validates card number, MM/YY expiry, CVV, and PIN and masks PAN', () => {
+  const valid = validateExternalCardDetails({
+    cardNumber: '4532 1234 5678 9010',
+    expiryDate: '09/26',
+    cvv: '418',
+    pin: '7392',
+  });
+  assert.equal(valid.valid, true);
+  if (valid.valid) {
+    assert.equal(valid.last4, '9010');
+    assert.equal(valid.maskedLabel, 'External Card •••• 9010');
+  }
+
+  assert.equal(validateExternalCardDetails(null).valid, false);
+  assert.equal(
+    validateExternalCardDetails({
+      cardNumber: '1234',
+      expiryDate: '09/26',
+      cvv: '418',
+      pin: '7392',
+    }).valid,
+    false
+  );
+  assert.equal(
+    validateExternalCardDetails({
+      cardNumber: '4532123456789010',
+      expiryDate: '13/26',
+      cvv: '418',
+      pin: '7392',
+    }).valid,
+    false
+  );
+  assert.equal(
+    validateExternalCardDetails({
+      cardNumber: '4532123456789010',
+      expiryDate: '09/26',
+      cvv: '12',
+      pin: '7392',
+    }).valid,
+    false
+  );
+  assert.equal(
+    validateExternalCardDetails({
+      cardNumber: '4532123456789010',
+      expiryDate: '09/26',
+      cvv: '418',
+      pin: '12',
+    }).valid,
+    false
+  );
+});
+

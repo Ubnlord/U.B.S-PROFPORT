@@ -163,7 +163,16 @@ export function formatCardNumber(digits: string): string {
 }
 
 function randomDigits(length: number): string {
+  const cryptoObj = globalThis.crypto;
   let out = '';
+  if (cryptoObj && typeof cryptoObj.getRandomValues === 'function') {
+    const buf = new Uint32Array(length);
+    cryptoObj.getRandomValues(buf);
+    for (let i = 0; i < length; i++) {
+      out += (buf[i] % 10).toString();
+    }
+    return out;
+  }
   for (let i = 0; i < length; i++) {
     out += Math.floor(Math.random() * 10).toString();
   }
@@ -313,6 +322,22 @@ export function maskUnpaidComplianceCode<T extends { codeValue: string; paymentS
   };
 }
 
+export function parsePositiveFiniteAmount(value: unknown, maxAmount = 100_000_000): number | null {
+  const num = typeof value === 'number' ? value : Number(value);
+  if (!Number.isFinite(num) || num <= 0 || num > maxAmount) {
+    return null;
+  }
+  return Math.round(num * 100) / 100;
+}
+
+export function parsePositiveIntId(value: unknown): number | null {
+  const num = typeof value === 'number' ? value : Number(value);
+  if (!Number.isSafeInteger(num) || num <= 0) {
+    return null;
+  }
+  return num;
+}
+
 export function validateSingleClearanceCode(params: {
   codeType: ComplianceCodeType;
   codeValue?: string;
@@ -385,7 +410,9 @@ export function validateTransferRequest(
     };
   }
 
-  const mustCheckCodes = input.enforceComplianceCodes || input.transferMode === 'wire_transfer';
+  const mustCheckCodes =
+    input.transferMode !== 'internal_transfer' &&
+    (input.enforceComplianceCodes || input.transferMode === 'wire_transfer');
   if (mustCheckCodes) {
     const requiredTypes: ComplianceCodeType[] =
       input.transferMode === 'wire_transfer'
@@ -518,4 +545,54 @@ export function validateProfileImageDataUrl(
     return { valid: false, error: 'Profile image must be smaller than 2 MB.' };
   }
   return { valid: true };
+}
+
+export function validateExternalCardDetails(
+  card: unknown
+): { valid: true; last4: string; maskedLabel: string } | { valid: false; error: string } {
+  if (!card || typeof card !== 'object') {
+    return {
+      valid: false,
+      error: 'Other bank ATM card details (card number, expiry date, CVV, and PIN) are required.',
+    };
+  }
+  const raw = card as Partial<Record<'cardNumber' | 'expiryDate' | 'cvv' | 'pin', unknown>>;
+  const digits = typeof raw.cardNumber === 'string' ? raw.cardNumber.replace(/[\s-]+/g, '') : '';
+  if (!/^\d{13,19}$/.test(digits)) {
+    return {
+      valid: false,
+      error: 'Please enter a valid 13 to 19-digit ATM card number.',
+    };
+  }
+
+  const expiry = typeof raw.expiryDate === 'string' ? raw.expiryDate.trim() : '';
+  if (!/^(0[1-9]|1[0-2])\/\d{2}$/.test(expiry)) {
+    return {
+      valid: false,
+      error: 'Please enter a valid card expiry date (MM/YY, e.g. 09/26).',
+    };
+  }
+
+  const cvv = typeof raw.cvv === 'string' ? raw.cvv.trim() : '';
+  if (!/^\d{3,4}$/.test(cvv)) {
+    return {
+      valid: false,
+      error: 'Please enter a valid 3 or 4-digit card CVV.',
+    };
+  }
+
+  const pin = typeof raw.pin === 'string' ? raw.pin.trim() : '';
+  if (!/^\d{4,6}$/.test(pin)) {
+    return {
+      valid: false,
+      error: 'Please enter a valid 4 to 6-digit card PIN.',
+    };
+  }
+
+  const last4 = digits.slice(-4);
+  return {
+    valid: true,
+    last4,
+    maskedLabel: `External Card •••• ${last4}`,
+  };
 }
