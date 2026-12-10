@@ -1094,6 +1094,68 @@ export async function createSupportTicket(userId: number, subject: string, messa
 
 const ADMIN_PASSCODE_SETTING_KEY = 'admin_passcode_hash';
 
+export async function getAdminAuthStatus() {
+  try {
+    const envPasscode = process.env.ADMIN_PASSCODE?.trim();
+    if (envPasscode) {
+      return { configured: true, managedByEnv: true };
+    }
+    const [row] = await db
+      .select()
+      .from(appSettings)
+      .where(eq(appSettings.key, ADMIN_PASSCODE_SETTING_KEY))
+      .limit(1);
+    return { configured: Boolean(row), managedByEnv: false };
+  } catch (error) {
+    console.error('Database error in getAdminAuthStatus:', error);
+    throw new Error('Failed to check administrator status.', { cause: error });
+  }
+}
+
+export async function claimAdminPasscode(passcode: string) {
+  try {
+    const envPasscode = process.env.ADMIN_PASSCODE?.trim();
+    if (envPasscode) {
+      return {
+        ok: false as const,
+        status: 403,
+        error: 'Administrator passcode is managed by environment configuration.',
+      };
+    }
+    const trimmed = passcode.trim();
+    if (trimmed.length < 8) {
+      return {
+        ok: false as const,
+        status: 400,
+        error: 'Administrator passcode must be at least 8 characters.',
+      };
+    }
+
+    return await db.transaction(async (tx) => {
+      const [existing] = await tx
+        .select()
+        .from(appSettings)
+        .where(eq(appSettings.key, ADMIN_PASSCODE_SETTING_KEY))
+        .limit(1);
+      if (existing) {
+        return {
+          ok: false as const,
+          status: 409,
+          error: 'Administrator passcode has already been claimed.',
+        };
+      }
+      await tx.insert(appSettings).values({
+        key: ADMIN_PASSCODE_SETTING_KEY,
+        value: hashPassword(trimmed),
+      });
+      return { ok: true as const };
+    });
+  } catch (error) {
+    console.error('Database error in claimAdminPasscode:', error);
+    throw new Error('Failed to claim administrator access.', { cause: error });
+  }
+}
+
 export async function verifyAdminLogin(passcode: string) {
   try {
     const envPasscode = process.env.ADMIN_PASSCODE?.trim();
