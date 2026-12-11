@@ -5,7 +5,7 @@ import { getTranslator } from './utils/i18n.ts';
 import { HomePage } from './components/HomePage.tsx';
 import { CreateAccountView } from './components/CreateAccountView.tsx';
 import { ClientLoginView } from './components/ClientLoginView.tsx';
-import { CustomerRecordsPortal } from './components/CustomerRecordsPortal.tsx';
+import { SupabaseCustomerDashboard } from './components/SupabaseCustomerDashboard.tsx';
 import { AdminAccessView } from './components/AdminAccessView.tsx';
 import { supabase } from './lib/supabase.ts';
 
@@ -168,7 +168,6 @@ export default function App() {
       setAuthMessage('');
       return { ok: true };
     }} />;
-  return <CustomerRecordsPortal user={user} profile={profile} message={authMessage}
-    onSignOut={async () => { await supabase.auth.signOut(); setUser(null); setProfile(null); navigateToView('home'); }}
-    onRefresh={() => loadProfile(user)} />;
+  return <SupabaseCustomerDashboard user={user} profile={profile}
+    onSignOut={async () => { await supabase.auth.signOut(); setUser(null); setProfile(null); navigateToView('home'); }} />;
 }
