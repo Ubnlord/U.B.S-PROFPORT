@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import type { ExchangeRateData, LanguageCode, CreateAccountPayload } from './types/banking.ts';
-import { DEFAULT_RATES } from './utils/bankingEngine.ts';
+import { DEFAULT_RATES, resolveViewModeFromLocation } from './utils/bankingEngine.ts';
 import { getTranslator } from './utils/i18n.ts';
 import { HomePage } from './components/HomePage.tsx';
 import { CreateAccountView } from './components/CreateAccountView.tsx';
@@ -11,10 +11,9 @@ import { supabase } from './lib/supabase.ts';
 
 type ViewMode = 'home' | 'register' | 'user' | 'admin';
 export default function App() {
-  const [viewMode, setViewMode] = useState<ViewMode>(() => {
-    const params = new URLSearchParams(window.location.search);
-    return params.get('view') === 'register' ? 'register' : params.get('view') === 'user' ? 'user' : params.get('view') === 'admin' ? 'admin' : 'home';
-  });
+  const [viewMode, setViewMode] = useState<ViewMode>(() =>
+    resolveViewModeFromLocation(window.location.pathname, window.location.search)
+  );
   const [language, setLanguage] = useState<LanguageCode>('en');
   const [darkMode, setDarkMode] = useState(true);
   const [user, setUser] = useState<any>(null);
@@ -61,8 +60,7 @@ export default function App() {
   }, []);
   useEffect(() => {
     const onPopState = () => {
-      const params = new URLSearchParams(window.location.search);
-      setViewMode(params.get('view') === 'register' ? 'register' : params.get('view') === 'user' ? 'user' : params.get('view') === 'admin' ? 'admin' : 'home');
+      setViewMode(resolveViewModeFromLocation(window.location.pathname, window.location.search));
     };
     window.addEventListener('popstate', onPopState);
     return () => window.removeEventListener('popstate', onPopState);
@@ -139,17 +137,26 @@ export default function App() {
     darkMode={darkMode} onToggleDarkMode={() => setDarkMode(v => !v)}
     onBackHome={() => navigateToView('home')} onOpenCreateAccount={() => navigateToView('register')}
     onLoginSubmit={async ({ email, password }) => {
-      let { data, error } = await supabase.auth.signInWithPassword({ email: email.trim().toLowerCase(), password });
+      const client = supabase;
+      if (!client) return { ok: false, error: configError || 'Supabase is not configured.' };
+      let { data, error } = await client.auth.signInWithPassword({ email: email.trim().toLowerCase(), password });
       if (error) {
+        if (error.message.toLowerCase().includes('email not confirmed')) {
+          return { ok: false, error: error.message };
+        }
         const migrationResponse = await fetch('/api/auth/migrate-legacy', {
           method: 'POST', headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ email: email.trim().toLowerCase(), password }),
         });
         const migration = await migrationResponse.json().catch(() => ({}));
         if (!migrationResponse.ok && migrationResponse.status !== 202) {
-          return { ok: false, error: migration.error || 'Sign-in failed. Existing account migration is unavailable.' };
+          const fallbackMsg =
+            migrationResponse.status === 503
+              ? (error.message || 'Invalid email address or password.')
+              : (migration.error || error.message || 'Sign-in failed. Please verify your email and password.');
+          return { ok: false, error: fallbackMsg };
         }
-        ({ data, error } = await supabase.auth.signInWithPassword({ email: email.trim().toLowerCase(), password }));
+        ({ data, error } = await client.auth.signInWithPassword({ email: email.trim().toLowerCase(), password }));
         if (error) return { ok: false, error: 'Account migration was accepted, but sign-in could not be completed. Use password recovery or try again.' };
       }
       if (!data.user) return { ok: false, error: 'Supabase did not return an authenticated customer.' };
@@ -169,5 +176,5 @@ export default function App() {
       return { ok: true };
     }} />;
   return <SupabaseCustomerDashboard user={user} profile={profile}
-    onSignOut={async () => { await supabase.auth.signOut(); setUser(null); setProfile(null); navigateToView('home'); }} />;
+    onSignOut={async () => { await supabase?.auth.signOut(); setUser(null); setProfile(null); navigateToView('home'); }} />;
 }

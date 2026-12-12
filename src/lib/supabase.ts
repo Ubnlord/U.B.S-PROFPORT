@@ -1,11 +1,11 @@
-import { createClient } from '@supabase/supabase-js';
+import { createClient, type SupabaseClient } from '@supabase/supabase-js';
+import { resolveBrowserSupabaseConfig } from './supabaseConfig.ts';
 
 // The publishable key is designed for browser use. Database access remains protected by RLS.
-const url = import.meta.env.VITE_SUPABASE_URL || 'https://gbabwzxoqimrqgudfiqq.supabase.co';
-const publishableKey = import.meta.env.VITE_SUPABASE_PUBLISHABLE_KEY
-  || import.meta.env.VITE_SUPABASE_ANON_KEY
-  || 'sb_publishable_C8FNvpnYXicD9LULM2LjeA_ZsLBs1tE';
+const config = resolveBrowserSupabaseConfig(import.meta.env as Record<string, unknown>);
 
-export const supabase = createClient(url, publishableKey, {
-  auth: { persistSession: true, autoRefreshToken: true, detectSessionInUrl: true },
-});
+export const supabase: SupabaseClient | null = config
+  ? createClient(config.url, config.publishableKey, {
+      auth: { persistSession: true, autoRefreshToken: true, detectSessionInUrl: true },
+    })
+  : null;

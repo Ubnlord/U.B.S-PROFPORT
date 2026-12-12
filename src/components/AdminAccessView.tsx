@@ -3,16 +3,6 @@ import type { FormEvent } from 'react';
 import { supabase } from '../lib/supabase.ts';
 import { SupabaseAdminDashboard } from './SupabaseAdminDashboard.tsx';
 
-type CustomerProfile = {
-  id: string;
-  full_name: string | null;
-  phone: string | null;
-  country: string | null;
-  city: string | null;
-  preferred_currency: string | null;
-  preferred_language: string | null;
-};
-
 export function AdminAccessView({ onBackHome }: { onBackHome: () => void }) {
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');

@@ -32,6 +32,10 @@ import {
   verifySessionToken,
 } from './passwordAuth.ts';
 import { getTranslator } from './i18n.ts';
+import {
+  resolveBrowserSupabaseConfig,
+  resolveServerSupabaseConfig,
+} from '../lib/supabaseConfig.ts';
 
 test('convertCurrency & getExchangeRateRatio convert accurately across USD, EUR, JPY, and KRW', () => {
   const eur = convertCurrency(1000, 'USD', 'EUR', DEFAULT_RATES);
@@ -418,6 +422,58 @@ test('validateExternalCardDetails validates card number, MM/YY expiry, CVV, and 
       pin: '12',
     }).valid,
     false
+  );
+});
+
+test('resolveBrowserSupabaseConfig and resolveServerSupabaseConfig validate env vars safely', () => {
+  assert.deepEqual(
+    resolveBrowserSupabaseConfig({
+      VITE_SUPABASE_URL: 'https://example.supabase.co/some/path',
+      VITE_SUPABASE_PUBLISHABLE_KEY: 'sb_publishable_demo_key',
+    }),
+    {
+      url: 'https://example.supabase.co',
+      publishableKey: 'sb_publishable_demo_key',
+    }
+  );
+
+  assert.deepEqual(
+    resolveBrowserSupabaseConfig({
+      VITE_SUPABASE_URL: 'https://example.supabase.co',
+      VITE_SUPABASE_ANON_KEY: 'anon_demo_key',
+    }),
+    {
+      url: 'https://example.supabase.co',
+      publishableKey: 'anon_demo_key',
+    }
+  );
+
+  assert.equal(
+    resolveBrowserSupabaseConfig({
+      VITE_SUPABASE_URL: 'ftp://invalid.supabase.co',
+      VITE_SUPABASE_PUBLISHABLE_KEY: 'sb_publishable_demo_key',
+    }),
+    null
+  );
+  assert.equal(resolveBrowserSupabaseConfig({}), null);
+
+  assert.deepEqual(
+    resolveServerSupabaseConfig({
+      VITE_SUPABASE_URL: 'https://example.supabase.co',
+      SUPABASE_SERVICE_ROLE_KEY: 'service_role_demo',
+    }),
+    {
+      url: 'https://example.supabase.co',
+      serviceRoleKey: 'service_role_demo',
+    }
+  );
+
+  assert.equal(
+    resolveServerSupabaseConfig({
+      VITE_SUPABASE_URL: 'https://example.supabase.co',
+      SUPABASE_SERVICE_ROLE_KEY: '   ',
+    }),
+    null
   );
 });
 
