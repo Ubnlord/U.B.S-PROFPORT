@@ -633,7 +633,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                           return;
                         }
                         const approved = window.confirm(
-                          `${preview.message || 'Review the synchronization preview.'}\\n\\nNo records have been changed yet. Continue with the data sync?`
+                          `${preview.message || 'Review the synchronization preview.'}\n\nNo records have been changed yet. Continue with the data sync?`
                         );
                         if (!approved) {
                           setFeedback({ type: 'ok', text: 'Preview completed. No records were changed.' });
