@@ -135,7 +135,7 @@ async function loadSupabaseAuthUsersByEmail(client: SupabaseClient): Promise<Map
   return byEmail;
 }
 
-export async function syncCloudSqlToSupabase(): Promise<SupabaseSyncSummary> {
+export async function syncCloudSqlToSupabase(options: { confirm?: boolean } = {}): Promise<SupabaseSyncSummary> {
   const client = getSupabaseAdminClient();
   if (!client) {
     return {
@@ -181,49 +181,42 @@ export async function syncCloudSqlToSupabase(): Promise<SupabaseSyncSummary> {
 
   // 1. Ensure each Cloud SQL user has a linked Supabase Auth UID + public.profiles row
   const authByEmail = await loadSupabaseAuthUsersByEmail(client);
+  const linkedUsers = cloudUsers.filter((row) => row.uid?.trim() || authByEmail.has(row.email.trim().toLowerCase())).length;
+  if (options.confirm !== true) {
+    const status = await getCloudSqlSupabaseStatus();
+    return {
+      ok: true,
+      fullSchemaSynced: status.fullCloudSqlSchemaReady,
+      usersLinked: linkedUsers,
+      profilesSynced: 0,
+      customerAccountsSynced: 0,
+      customerTransactionsSynced: 0,
+      customerSupportSynced: 0,
+      mirroredTables: {
+        users: cloudUsers.length,
+        cards: cloudCards.length,
+        transactions: cloudTransactions.length,
+        loans: cloudLoans.length,
+        investments: cloudInvestments.length,
+        complianceCodes: cloudCompliance.length,
+        supportMessages: cloudSupport.length,
+      },
+      warnings: status.fullCloudSqlSchemaReady ? [] : ['Full Cloud SQL schema migration is not completely installed.'],
+      message: 'PREVIEW ONLY — no records were changed. Review the source counts and linked-account count, then explicitly confirm the sync.',
+    };
+  }
   const uidByUserId = new Map<number, string>();
   let usersLinked = 0;
   let profilesSynced = 0;
 
   for (const row of cloudUsers) {
     const cleanEmail = row.email.trim().toLowerCase();
-    let uid = row.uid?.trim() || authByEmail.get(cleanEmail) || '';
+    const uid = row.uid?.trim() || authByEmail.get(cleanEmail) || '';
 
-    if (!uid) {
-      const tempPassword = `${crypto.randomBytes(24).toString('base64url')}A1!`;
-      const { data: createdAuth, error: createErr } = await client.auth.admin.createUser({
-        email: cleanEmail,
-        password: tempPassword,
-        email_confirm: true,
-        user_metadata: {
-          full_name: row.fullName,
-          phone: row.phone,
-          county: row.county,
-          country: row.country,
-          home_address: row.homeAddress,
-          city: row.city,
-          state: row.state,
-          postal_code: row.postalCode,
-          date_of_birth: row.dateOfBirth,
-          occupation: row.occupation,
-          account_type: row.accountType,
-          preferred_currency: row.preferredCurrency,
-          preferred_language: row.preferredLanguage,
-        },
-      });
-
-      if (!createErr && createdAuth?.user?.id) {
-        uid = createdAuth.user.id;
-        authByEmail.set(cleanEmail, uid);
-      } else if (createErr) {
-        warnings.push(`Auth sync skipped for ${cleanEmail}: ${createErr.message}`);
-      }
-    }
-
+    // Never create accounts with unknown temporary passwords and never mutate the source database.
     if (uid) {
       uidByUserId.set(row.id, uid);
       if (row.uid !== uid) {
-        await db.update(users).set({ uid }).where(eq(users.id, row.id));
         usersLinked += 1;
       }
 
@@ -282,7 +275,7 @@ export async function syncCloudSqlToSupabase(): Promise<SupabaseSyncSummary> {
             account_label: row.accountType || 'Private Checking',
             account_reference: row.accountNumber,
             currency: active.currency,
-            balance: Math.max(0, Number(active.balance) || 0),
+            balance: Number(active.balance),
             status:
               row.status === 'suspended' || row.status === 'blocked' ? row.status : 'active',
             updated_at: new Date().toISOString(),
@@ -317,7 +310,7 @@ export async function syncCloudSqlToSupabase(): Promise<SupabaseSyncSummary> {
             tx.currency === 'EUR' || tx.currency === 'JPY' || tx.currency === 'KRW'
               ? tx.currency
               : 'USD',
-          amount: Math.max(0, Number(tx.amount) || 0),
+          amount: Number(tx.amount),
           description: tx.description,
           status:
             tx.status === 'pending' || tx.status === 'rejected' ? tx.status : 'completed',
@@ -380,11 +373,12 @@ export async function syncCloudSqlToSupabase(): Promise<SupabaseSyncSummary> {
   }
 
   // 3. Mirror full Cloud SQL banking tables if 20261212090000_cloudsql_full_schema_sync.sql is applied
-  const fullSchemaReady =
-    (await tableExistsInSupabase(client, 'users')) &&
-    (await tableExistsInSupabase(client, 'cards')) &&
-    (await tableExistsInSupabase(client, 'transactions')) &&
-    (await tableExistsInSupabase(client, 'compliance_codes'));
+  const requiredMirrorTables = [
+    'users', 'cards', 'transactions', 'loans', 'investments',
+    'compliance_codes', 'support_messages', 'app_settings',
+  ];
+  const readiness = await Promise.all(requiredMirrorTables.map((table) => tableExistsInSupabase(client, table)));
+  const fullSchemaReady = readiness.every(Boolean);
 
   const mirroredTables = {
     users: 0,
