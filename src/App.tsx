@@ -432,7 +432,7 @@ export default function App() {
           }
           return { ok: false, error: res.error };
         }}
-        onSyncToSupabase={async () => {
+        onSyncToSupabase={async (confirm = false) => {
           const res = await apiRequest<{
             result?: { message?: string };
             overview?: AdminDashboardPayload;
@@ -440,6 +440,7 @@ export default function App() {
             method: 'POST',
             token: adminToken,
             role: 'admin',
+            body: { confirm },
           });
           if (res.ok) {
             if (res.data?.overview) {
