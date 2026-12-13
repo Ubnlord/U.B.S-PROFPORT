@@ -1,10 +1,23 @@
 import crypto from 'node:crypto';
 
 const EPHEMERAL_SESSION_SECRET = crypto.randomBytes(32).toString('hex');
+let warnedEphemeralSecret = false;
 
 function getSessionSecret(): string {
   const configured = process.env.SESSION_SECRET?.trim();
-  return configured && configured.length >= 16 ? configured : EPHEMERAL_SESSION_SECRET;
+  if (configured && configured.length >= 16) {
+    return configured;
+  }
+  if (
+    !warnedEphemeralSecret &&
+    (process.env.NODE_ENV === 'production' || process.env.VERCEL === '1')
+  ) {
+    warnedEphemeralSecret = true;
+    console.warn(
+      'SESSION_SECRET is not configured; using an ephemeral in-memory signing key.'
+    );
+  }
+  return EPHEMERAL_SESSION_SECRET;
 }
 
 export function hashPassword(plain: string): string {

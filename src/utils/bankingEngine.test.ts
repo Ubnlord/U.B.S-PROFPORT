@@ -36,6 +36,7 @@ import {
   resolveBrowserSupabaseConfig,
   resolveServerSupabaseConfig,
 } from '../lib/supabaseConfig.ts';
+import { resolvePostgresPoolConfig } from '../db/index.ts';
 
 test('convertCurrency & getExchangeRateRatio convert accurately across USD, EUR, JPY, and KRW', () => {
   const eur = convertCurrency(1000, 'USD', 'EUR', DEFAULT_RATES);
@@ -475,5 +476,34 @@ test('resolveBrowserSupabaseConfig and resolveServerSupabaseConfig validate env 
     }),
     null
   );
+});
+
+test('resolvePostgresPoolConfig supports DATABASE_URL with cloud SSL and SQL_* fallback', () => {
+  const cloudCfg = resolvePostgresPoolConfig({
+    DATABASE_URL: 'postgres://user:pass@db.example.supabase.co:6543/postgres',
+  });
+  assert.equal(cloudCfg.connectionString, 'postgres://user:pass@db.example.supabase.co:6543/postgres');
+  assert.deepEqual(cloudCfg.ssl, { rejectUnauthorized: false });
+
+  const localUrlCfg = resolvePostgresPoolConfig({
+    DATABASE_URL: 'postgres://user:pass@localhost:5432/ubs_profort',
+  });
+  assert.equal(localUrlCfg.connectionString, 'postgres://user:pass@localhost:5432/ubs_profort');
+  assert.equal(localUrlCfg.ssl, undefined);
+
+  const disabledSslCfg = resolvePostgresPoolConfig({
+    DATABASE_URL: 'postgres://user:pass@db.example.com:5432/ubs_profort',
+    DATABASE_SSL: 'disable',
+  });
+  assert.equal(disabledSslCfg.ssl, undefined);
+
+  const sqlFieldsCfg = resolvePostgresPoolConfig({
+    SQL_HOST: '127.0.0.1',
+    SQL_USER: 'postgres',
+    SQL_PASSWORD: 'secret',
+    SQL_DB_NAME: 'banking',
+  });
+  assert.equal(sqlFieldsCfg.host, '127.0.0.1');
+  assert.equal(sqlFieldsCfg.database, 'banking');
 });
 

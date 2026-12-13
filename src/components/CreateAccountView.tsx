@@ -547,28 +547,31 @@ export const CreateAccountView: React.FC<CreateAccountViewProps> = ({
             <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 space-y-4">
               <div className="flex items-center gap-2.5 text-slate-900 dark:text-amber-400">
                 <UserCheck className="h-5 w-5" />
-                <h2 className="font-display text-lg font-bold">Instant Provisioning</h2>
+                <h2 className="font-display text-lg font-bold">Instant Account Provisioning</h2>
               </div>
               <p className="text-xs leading-relaxed text-slate-600 dark:text-slate-300">
-                Every newly created UBS-PROFORT client profile automatically receives:
+                Submitting this form opens your private banking workspace immediately with:
               </p>
               <ul className="space-y-2.5 text-xs text-slate-700 dark:text-slate-200">
                 <li className="flex items-start gap-2">
                   <ShieldCheck className="h-4 w-4 text-emerald-500 shrink-0 mt-0.5" />
-                  <span>Valid 10-digit International Account Number & Swiss IBAN</span>
+                  <span>
+                    Dedicated Swiss IBAN, unique 10-digit account number, and zero starting balance
+                    until your first verified deposit
+                  </span>
                 </li>
                 <li className="flex items-start gap-2">
                   <CreditCard className="h-4 w-4 text-emerald-500 shrink-0 mt-0.5" />
                   <span>
-                    Virtual Debit, Credit & ATM Cards with front-facing CVV, Expiry Date, and
-                    instant freeze controls
+                    Three active virtual cards issued automatically (Debit, Credit, and ATM) with
+                    instant card freeze control
                   </span>
                 </li>
                 <li className="flex items-start gap-2">
                   <Globe className="h-4 w-4 text-emerald-500 shrink-0 mt-0.5" />
                   <span>
-                    Dedicated primary currency ledger (USD, EUR, JPY, or KRW) opening at 0.00 balance
-                    until you submit a deposit verified by an administrator
+                    Multi-currency support (USD, EUR, JPY, or KRW) with live FX conversion and
+                    9-language localization
                   </span>
                 </li>
               </ul>
@@ -577,15 +580,15 @@ export const CreateAccountView: React.FC<CreateAccountViewProps> = ({
             <div className="overflow-hidden rounded-2xl border border-slate-200 dark:border-slate-800 bg-slate-900">
               <img
                 src="/assets/aistudio/IMG-20261201-WA0009_b815f30a.jpg"
-                alt="UBS-PROFORT Official Debit Card"
+                alt="UBS-PROFORT Private Client Card Design"
                 referrerPolicy="no-referrer"
                 className="w-full h-44 object-cover"
               />
               <div className="p-4 text-xs text-slate-300">
-                <div className="font-semibold text-white">Issued on Account Activation</div>
+                <div className="font-semibold text-white">Full Banking Workspace</div>
                 <div className="mt-1">
-                  Your Debit, Credit, and ATM cards are embossed with your registered Full Name and
-                  ready immediately inside Cards & ATM.
+                  Wire transfers, internal transfers, deposits, bill payments, loans, investments,
+                  and support open immediately in your Client Portal.
                 </div>
               </div>
             </div>

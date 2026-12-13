@@ -13,8 +13,11 @@ export default async function handler(req: any, res: any) {
 
   const supabaseUrl = process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL;
   const serviceRoleKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
-  const legacyDbConfigured = ['SQL_HOST', 'SQL_USER', 'SQL_PASSWORD', 'SQL_DB_NAME']
-    .every((key) => Boolean(process.env[key]?.trim()));
+  const legacyDbConfigured =
+    Boolean(process.env.DATABASE_URL?.trim()) ||
+    ['SQL_HOST', 'SQL_USER', 'SQL_PASSWORD', 'SQL_DB_NAME'].every((key) =>
+      Boolean(process.env[key]?.trim())
+    );
 
   if (!supabaseUrl || !serviceRoleKey || !legacyDbConfigured) {
     return res.status(503).json({

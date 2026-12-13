@@ -25,11 +25,13 @@ import {
   createInvestmentPosition,
   createLoanApplication,
   createSupportTicket,
+  ensureSupabaseUserInPostgres,
   executeUserTransfer,
   getAdminAuthStatus,
   getAdminOverviewData,
   getUserById,
   getUserDashboardData,
+  linkUserSupabaseUid,
   payUserBill,
   redeemInvestmentPosition,
   registerUserAccount,
@@ -341,7 +343,10 @@ app.post('/api/auth/migrate-legacy', authLoginLimiter, async (req, res) => {
       return res.status(400).json({ error: 'Valid email address and password are required.' });
     }
 
-    if (!process.env.SQL_HOST || !process.env.SQL_DB_NAME) {
+    const hasDb = Boolean(
+      process.env.DATABASE_URL?.trim() || (process.env.SQL_HOST && process.env.SQL_DB_NAME)
+    );
+    if (!hasDb) {
       return res.status(401).json({ error: 'Invalid email address or password.' });
     }
 
@@ -430,6 +435,59 @@ app.post('/api/auth/migrate-legacy', authLoginLimiter, async (req, res) => {
   }
 });
 
+app.post('/api/auth/supabase-exchange', authLoginLimiter, async (req, res) => {
+  try {
+    const authHeader = req.headers.authorization;
+    const headerToken =
+      authHeader && authHeader.startsWith('Bearer ')
+        ? authHeader.slice('Bearer '.length).trim()
+        : '';
+    const bodyToken =
+      typeof (req.body as { accessToken?: unknown })?.accessToken === 'string'
+        ? ((req.body as { accessToken: string }).accessToken || '').trim()
+        : '';
+    const accessToken = headerToken || bodyToken;
+
+    if (!accessToken || accessToken.length > 8192) {
+      return res.status(400).json({ error: 'Valid Supabase access token is required.' });
+    }
+
+    const supabaseAdmin = getSupabaseAdminClient();
+    if (!supabaseAdmin) {
+      return res.status(503).json({
+        error: 'Supabase authentication verification is unavailable until server credentials are configured.',
+      });
+    }
+
+    const { data, error } = await supabaseAdmin.auth.getUser(accessToken);
+    if (error || !data?.user?.id || !data.user.email) {
+      return res.status(401).json({ error: 'Invalid or expired Supabase session.' });
+    }
+
+    const linked = await ensureSupabaseUserInPostgres({
+      uid: data.user.id,
+      email: data.user.email,
+      metadata: (data.user.user_metadata as Record<string, unknown> | undefined) ?? null,
+    });
+
+    if (!linked.ok) {
+      return res.status(403).json({ error: linked.error });
+    }
+
+    const token = signSessionToken({
+      sub: `user:${linked.user.id}`,
+      userId: linked.user.id,
+      email: linked.user.email,
+      role: 'user',
+    });
+    const dashboard = await getUserDashboardData(linked.user.id);
+    res.json({ token, user: linked.user, dashboard });
+  } catch (error) {
+    console.error('POST /api/auth/supabase-exchange failed:', error);
+    res.status(500).json({ error: 'Unable to link Supabase session.' });
+  }
+});
+
 app.post('/api/accounts/register', registerLimiter, async (req, res) => {
   try {
     const body = req.body as Partial<CreateAccountPayload>;
@@ -438,10 +496,11 @@ app.post('/api/accounts/register', registerLimiter, async (req, res) => {
       return res.status(400).json({ error: check.error });
     }
 
+    const cleanEmail = body.email!.trim().toLowerCase();
     const result = await registerUserAccount({
       fullName: body.fullName!.trim(),
       phone: body.phone!.trim(),
-      email: body.email!.trim().toLowerCase(),
+      email: cleanEmail,
       password: body.password!,
       county: body.county!.trim(),
       homeAddress: body.homeAddress!.trim(),
@@ -458,6 +517,58 @@ app.post('/api/accounts/register', registerLimiter, async (req, res) => {
 
     if (!result.ok) {
       return res.status(400).json({ error: result.error });
+    }
+
+    const supabaseAdmin = getSupabaseAdminClient();
+    if (supabaseAdmin) {
+      try {
+        const { data: createdSupa, error: supaError } = await supabaseAdmin.auth.admin.createUser({
+          email: cleanEmail,
+          password: body.password!,
+          email_confirm: true,
+          user_metadata: {
+            full_name: result.user.fullName,
+            phone: result.user.phone,
+            county: result.user.county,
+            country: result.user.country,
+            home_address: result.user.homeAddress,
+            city: result.user.city,
+            state: result.user.state,
+            postal_code: result.user.postalCode,
+            date_of_birth: result.user.dateOfBirth,
+            occupation: result.user.occupation,
+            account_type: result.user.accountType,
+            preferred_currency: result.user.preferredCurrency,
+            preferred_language: result.user.preferredLanguage,
+          },
+        });
+        if (!supaError && createdSupa?.user?.id) {
+          await linkUserSupabaseUid(result.user.id, createdSupa.user.id);
+          await supabaseAdmin
+            .from('profiles')
+            .upsert(
+              {
+                id: createdSupa.user.id,
+                full_name: result.user.fullName,
+                phone: result.user.phone,
+                county: result.user.county,
+                country: result.user.country,
+                home_address: result.user.homeAddress,
+                city: result.user.city,
+                state: result.user.state,
+                postal_code: result.user.postalCode,
+                date_of_birth: result.user.dateOfBirth,
+                occupation: result.user.occupation,
+                account_type: result.user.accountType,
+                preferred_currency: result.user.preferredCurrency,
+                preferred_language: result.user.preferredLanguage,
+              },
+              { onConflict: 'id' }
+            );
+        }
+      } catch (syncError) {
+        console.warn('Supabase registration sync skipped:', syncError);
+      }
     }
 
     const token = signSessionToken({

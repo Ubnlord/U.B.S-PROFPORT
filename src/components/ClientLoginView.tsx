@@ -107,7 +107,7 @@ export const ClientLoginView: React.FC<ClientLoginViewProps> = ({
             {t.clientSignInTitle}
           </h1>
           <p className="mt-1.5 text-sm text-slate-600 dark:text-slate-300">
-            Sign in with your registered email address and password to access your customer profile and saved records.
+            Sign in with your registered email address and password to access your multi-currency account, virtual cards, transfers, and statements.
           </p>
 
           {message && (

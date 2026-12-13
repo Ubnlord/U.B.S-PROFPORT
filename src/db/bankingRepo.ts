@@ -1,4 +1,4 @@
-import { desc, eq } from 'drizzle-orm';
+import { desc, eq, or } from 'drizzle-orm';
 import { db } from './index.ts';
 import {
   appSettings,
@@ -11,6 +11,7 @@ import {
   users,
 } from './schema.ts';
 import {
+  ACCOUNT_TYPES,
   buildSingleCurrencyBalances,
   convertCurrency,
   DEFAULT_RATES,
@@ -390,7 +391,9 @@ export async function updateUserProfile(
   }
 }
 
-export async function registerUserAccount(params: CreateAccountPayload) {
+export async function registerUserAccount(
+  params: CreateAccountPayload & { uid?: string }
+) {
   try {
     const cleanEmail = params.email.trim().toLowerCase();
     const existingByEmail = await db
@@ -407,50 +410,189 @@ export async function registerUserAccount(params: CreateAccountPayload) {
     const passwordHash = hashPassword(params.password);
     const singleBalances = buildSingleCurrencyBalances(params.preferredCurrency, 0);
 
-    const [created] = await db
-      .insert(users)
-      .values({
-        email: cleanEmail,
-        passwordHash,
-        fullName: params.fullName.trim(),
-        role: 'user',
-        status: 'active',
-        phone: params.phone.trim(),
-        county: params.county.trim(),
-        country: params.country?.trim() || null,
-        homeAddress: params.homeAddress.trim(),
-        city: params.city.trim(),
-        state: params.state.trim(),
-        postalCode: params.postalCode?.trim() || null,
-        dateOfBirth: params.dateOfBirth?.trim() || null,
-        occupation: params.occupation?.trim() || null,
-        accountType: params.accountType,
-        preferredCurrency: params.preferredCurrency,
-        preferredLanguage: params.preferredLanguage,
-        accountNumber,
-        iban,
-        balanceUsd: singleBalances.balanceUsd,
-        balanceEur: singleBalances.balanceEur,
-        balanceJpy: singleBalances.balanceJpy,
-        balanceKrw: singleBalances.balanceKrw,
-        requireCotCode: true,
-        requireTaxCode: true,
-        requireImfCode: true,
-      })
-      .returning();
+    const created = await db.transaction(async (tx) => {
+      const [inserted] = await tx
+        .insert(users)
+        .values({
+          uid: params.uid?.trim() || null,
+          email: cleanEmail,
+          passwordHash,
+          fullName: params.fullName.trim(),
+          role: 'user',
+          status: 'active',
+          phone: params.phone.trim(),
+          county: params.county.trim(),
+          country: params.country?.trim() || null,
+          homeAddress: params.homeAddress.trim(),
+          city: params.city.trim(),
+          state: params.state.trim(),
+          postalCode: params.postalCode?.trim() || null,
+          dateOfBirth: params.dateOfBirth?.trim() || null,
+          occupation: params.occupation?.trim() || null,
+          accountType: params.accountType,
+          preferredCurrency: params.preferredCurrency,
+          preferredLanguage: params.preferredLanguage,
+          accountNumber,
+          iban,
+          balanceUsd: singleBalances.balanceUsd,
+          balanceEur: singleBalances.balanceEur,
+          balanceJpy: singleBalances.balanceJpy,
+          balanceKrw: singleBalances.balanceKrw,
+          requireCotCode: true,
+          requireTaxCode: true,
+          requireImfCode: true,
+        })
+        .returning();
 
-    const generatedCards = generateCardSet(created.fullName);
-    await db.insert(cards).values(
-      generatedCards.map((c) => ({
-        userId: created.id,
-        ...c,
-      }))
-    );
+      const generatedCards = generateCardSet(inserted.fullName);
+      await tx.insert(cards).values(
+        generatedCards.map((c) => ({
+          userId: inserted.id,
+          ...c,
+        }))
+      );
+
+      return inserted;
+    });
 
     return { ok: true as const, user: serializeUser(created) };
   } catch (error) {
     console.error('Database error in registerUserAccount:', error);
     throw new Error('Failed to register client account.', { cause: error });
+  }
+}
+
+export async function linkUserSupabaseUid(userId: number, uid: string) {
+  const cleanUid = uid.trim();
+  if (!cleanUid) return;
+  await db.update(users).set({ uid: cleanUid }).where(eq(users.id, userId));
+}
+
+function normalizeCurrency(val: unknown): CurrencyCode {
+  return val === 'EUR' || val === 'JPY' || val === 'KRW' ? val : 'USD';
+}
+
+function normalizeLanguage(val: unknown): LanguageCode {
+  return val === 'es' ||
+    val === 'it' ||
+    val === 'pt' ||
+    val === 'nl' ||
+    val === 'fr' ||
+    val === 'ja' ||
+    val === 'ko' ||
+    val === 'zh'
+    ? val
+    : 'en';
+}
+
+function normalizeAccountType(val: unknown): AccountType {
+  return typeof val === 'string' && ACCOUNT_TYPES.includes(val as AccountType)
+    ? (val as AccountType)
+    : 'Private Checking';
+}
+
+function cleanMetadataString(val: unknown, maxLen: number): string | null {
+  if (typeof val !== 'string') return null;
+  const trimmed = val.trim();
+  return trimmed ? trimmed.slice(0, maxLen) : null;
+}
+
+export async function ensureSupabaseUserInPostgres(params: {
+  uid: string;
+  email: string;
+  metadata?: Record<string, unknown> | null;
+}) {
+  try {
+    const cleanUid = params.uid.trim();
+    const cleanEmail = params.email.trim().toLowerCase();
+    if (!cleanUid || !cleanEmail) {
+      return { ok: false as const, error: 'Verified email and user ID are required.' };
+    }
+
+    const [existing] = await db
+      .select()
+      .from(users)
+      .where(or(eq(users.uid, cleanUid), eq(users.email, cleanEmail)))
+      .limit(1);
+
+    if (existing) {
+      if (existing.status === 'blocked') {
+        return {
+          ok: false as const,
+          error: 'This account has been blocked. Please contact compliance support.',
+        };
+      }
+      if (!existing.uid) {
+        const [updated] = await db
+          .update(users)
+          .set({ uid: cleanUid })
+          .where(eq(users.id, existing.id))
+          .returning();
+        return { ok: true as const, user: serializeUser(updated ?? existing) };
+      }
+      return { ok: true as const, user: serializeUser(existing) };
+    }
+
+    const meta = params.metadata ?? {};
+    const emailFallbackName = cleanEmail.split('@')[0]?.replace(/[._-]+/g, ' ') || 'Private Client';
+    const fullName =
+      cleanMetadataString(meta.full_name ?? meta.fullName, 120) || emailFallbackName;
+    const preferredCurrency = normalizeCurrency(meta.preferred_currency ?? meta.preferredCurrency);
+    const preferredLanguage = normalizeLanguage(meta.preferred_language ?? meta.preferredLanguage);
+    const accountType = normalizeAccountType(meta.account_type ?? meta.accountType);
+    const accountNumber = generateAccountNumber();
+    const iban = generateIban(accountNumber);
+    const singleBalances = buildSingleCurrencyBalances(preferredCurrency, 0);
+
+    const created = await db.transaction(async (tx) => {
+      const [inserted] = await tx
+        .insert(users)
+        .values({
+          uid: cleanUid,
+          email: cleanEmail,
+          passwordHash: null,
+          fullName,
+          role: 'user',
+          status: 'active',
+          phone: cleanMetadataString(meta.phone, 40),
+          county: cleanMetadataString(meta.county, 100),
+          country: cleanMetadataString(meta.country, 100),
+          homeAddress: cleanMetadataString(meta.home_address ?? meta.homeAddress, 200),
+          city: cleanMetadataString(meta.city, 100),
+          state: cleanMetadataString(meta.state, 100),
+          postalCode: cleanMetadataString(meta.postal_code ?? meta.postalCode, 30),
+          dateOfBirth: cleanMetadataString(meta.date_of_birth ?? meta.dateOfBirth, 30),
+          occupation: cleanMetadataString(meta.occupation, 120),
+          accountType,
+          preferredCurrency,
+          preferredLanguage,
+          accountNumber,
+          iban,
+          balanceUsd: singleBalances.balanceUsd,
+          balanceEur: singleBalances.balanceEur,
+          balanceJpy: singleBalances.balanceJpy,
+          balanceKrw: singleBalances.balanceKrw,
+          requireCotCode: true,
+          requireTaxCode: true,
+          requireImfCode: true,
+        })
+        .returning();
+
+      const generatedCards = generateCardSet(inserted.fullName);
+      await tx.insert(cards).values(
+        generatedCards.map((c) => ({
+          userId: inserted.id,
+          ...c,
+        }))
+      );
+
+      return inserted;
+    });
+
+    return { ok: true as const, user: serializeUser(created) };
+  } catch (error) {
+    console.error('Database error in ensureSupabaseUserInPostgres:', error);
+    throw new Error('Failed to link customer account.', { cause: error });
   }
 }
 

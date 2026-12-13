@@ -1,4 +1,4 @@
-const DEFAULT_RATES = { USD: 1, EUR: 0.92, JPY: 149.5, KRW: 1335 };
+const DEFAULT_RATES = { USD: 1, EUR: 0.924, JPY: 152.4, KRW: 1384.5 };
 
 export default async function handler(_req: any, res: any) {
   res.setHeader('Cache-Control', 's-maxage=300, stale-while-revalidate=600');
