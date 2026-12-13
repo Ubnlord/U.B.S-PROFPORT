@@ -107,7 +107,7 @@ export async function getCloudSqlSupabaseStatus(): Promise<SupabaseSyncStatus> {
   const [
     hasAccounts, hasCustomerTransactions, hasCustomerSupport,
     hasUsers, hasCards, hasTransactions, hasLoans, hasInvestments,
-    hasCompliance, hasSupportMessages, hasSettings, hasProfiles,
+    hasCompliance, hasSupportMessages, hasSettings, hasProfiles, hasSyncRuns,
   ] = await Promise.all([
     tableExistsInSupabase(client, 'customer_accounts'),
     tableExistsInSupabase(client, 'customer_transactions'),
@@ -121,13 +121,14 @@ export async function getCloudSqlSupabaseStatus(): Promise<SupabaseSyncStatus> {
     tableExistsInSupabase(client, 'support_messages'),
     tableExistsInSupabase(client, 'app_settings'),
     tableExistsInSupabase(client, 'profiles'),
+    tableExistsInSupabase(client, 'cloudsql_sync_runs'),
   ]);
 
   return {
     supabaseConfigured: true,
     customerTablesReady: hasAccounts && hasCustomerTransactions && hasCustomerSupport,
     fullCloudSqlSchemaReady: hasUsers && hasCards && hasTransactions && hasLoans &&
-      hasInvestments && hasCompliance && hasSupportMessages && hasSettings && hasProfiles,
+      hasInvestments && hasCompliance && hasSupportMessages && hasSettings && hasProfiles && hasSyncRuns,
   };
 }
 
@@ -286,6 +287,27 @@ export async function syncCloudSqlToSupabase(options: { confirm?: boolean; backu
       mirroredTables: { users: 0, cards: 0, transactions: 0, loans: 0, investments: 0, complianceCodes: 0, supportMessages: 0 },
       warnings: ['A verified, restorable Cloud SQL backup must be confirmed and its backup reference recorded before any write.'],
       message: 'Sync blocked. Verify a restorable backup of the original Cloud SQL database, then provide its backup reference.',
+    };
+  }
+
+  const { data: syncRun, error: syncRunError } = await client
+    .from('cloudsql_sync_runs')
+    .insert({
+      status: 'running',
+      backup_reference: options.backupReference!.trim(),
+      source_counts: sourceCounts,
+      destination_counts_before: destinationCounts,
+      warnings: [],
+    })
+    .select('id')
+    .single();
+  if (syncRunError || !syncRun?.id) {
+    return {
+      ok: false, fullSchemaSynced: false, usersLinked: 0, profilesSynced: 0,
+      customerAccountsSynced: 0, customerTransactionsSynced: 0, customerSupportSynced: 0,
+      mirroredTables: { users: 0, cards: 0, transactions: 0, loans: 0, investments: 0, complianceCodes: 0, supportMessages: 0 },
+      warnings: [`Unable to create sync recovery record: ${syncRunError?.message || 'unknown error'}`],
+      message: 'Sync blocked because the recovery ledger could not record this attempt. No records were written.',
     };
   }
 
@@ -626,9 +648,23 @@ export async function syncCloudSqlToSupabase(options: { confirm?: boolean; backu
     }
   }
 
+  const ledgerStatus = warnings.length === 0 ? 'completed' : 'partial';
+  const { error: ledgerUpdateError } = await client
+    .from('cloudsql_sync_runs')
+    .update({
+      status: ledgerStatus,
+      destination_counts_after: postSyncCounts,
+      warnings,
+      finished_at: new Date().toISOString(),
+    })
+    .eq('id', syncRun.id);
+  if (ledgerUpdateError) {
+    warnings.push(`Recovery ledger finalization failed: ${ledgerUpdateError.message}. Treat this attempt as interrupted and reconcile before retrying.`);
+  }
+
   const message = warnings.length === 0
     ? `Sync completed and mirror-table row-count checks passed. Backup reference: ${options.backupReference?.trim()}.`
-    : `Sync is incomplete or requires review. Some tables may have been written. Deterministic upserts can be retried, but do not cut over until warnings are resolved. Backup reference: ${options.backupReference?.trim()}.`;
+    : `Sync is incomplete or requires review. The recovery ledger records this attempt where available. Some tables may have been written; retry deterministic upserts only after reviewing counts and warnings. Do not cut over.`;
 
   return {
     ok: warnings.length === 0,
