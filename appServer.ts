@@ -1767,9 +1767,9 @@ app.get('/api/admin/supabase-status', requireAuth, requireAdminSession, async (_
   }
 });
 
-app.post('/api/admin/supabase-sync', requireAuth, requireAdminSession, async (_req, res) => {
+app.post('/api/admin/supabase-sync', requireAuth, requireAdminSession, async (req, res) => {
   try {
-    const result = await syncCloudSqlToSupabase();
+    const result = await syncCloudSqlToSupabase({ confirm: req.body?.confirm === true });
     if (!result.ok) {
       return res.status(503).json({ error: result.message, result });
     }
