@@ -1,6 +1,5 @@
-import crypto from 'node:crypto';
 import type { SupabaseClient } from '@supabase/supabase-js';
-import { asc, eq } from 'drizzle-orm';
+import { asc } from 'drizzle-orm';
 import { db } from '../db/index.ts';
 import {
   cards,
@@ -48,7 +47,7 @@ export function buildSupabaseUserMirrorRow(
 ) {
   return {
     id: row.id,
-    uid: resolvedUid ?? row.uid ?? null,
+    uid: resolvedUid ?? null,
     email: row.email,
     full_name: row.fullName,
     role: row.role,
@@ -181,7 +180,8 @@ export async function syncCloudSqlToSupabase(options: { confirm?: boolean } = {}
 
   // 1. Ensure each Cloud SQL user has a linked Supabase Auth UID + public.profiles row
   const authByEmail = await loadSupabaseAuthUsersByEmail(client);
-  const linkedUsers = cloudUsers.filter((row) => row.uid?.trim() || authByEmail.has(row.email.trim().toLowerCase())).length;
+  const knownAuthUids = new Set(authByEmail.values());
+  const linkedUsers = cloudUsers.filter((row) => (row.uid && knownAuthUids.has(row.uid)) || authByEmail.has(row.email.trim().toLowerCase())).length;
   if (options.confirm !== true) {
     const status = await getCloudSqlSupabaseStatus();
     return {
@@ -211,7 +211,7 @@ export async function syncCloudSqlToSupabase(options: { confirm?: boolean } = {}
 
   for (const row of cloudUsers) {
     const cleanEmail = row.email.trim().toLowerCase();
-    const uid = row.uid?.trim() || authByEmail.get(cleanEmail) || '';
+    const uid = (row.uid?.trim() && knownAuthUids.has(row.uid.trim()) ? row.uid.trim() : '') || authByEmail.get(cleanEmail) || '';
 
     // Never create accounts with unknown temporary passwords and never mutate the source database.
     if (uid) {
