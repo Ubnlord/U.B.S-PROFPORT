@@ -78,6 +78,11 @@ export function buildSupabaseUserMirrorRow(
   };
 }
 
+async function exactTableCount(client: SupabaseClient, table: string): Promise<number | null> {
+  const { count, error } = await client.from(table).select('*', { head: true, count: 'exact' });
+  return error || typeof count !== 'number' ? null : count;
+}
+
 async function tableExistsInSupabase(client: SupabaseClient, table: string): Promise<boolean> {
   const { error } = await client.from(table).select('*', { head: true, count: 'exact' });
   if (!error) return true;
@@ -146,7 +151,7 @@ async function loadSupabaseAuthUsersByEmail(client: SupabaseClient): Promise<Map
   return byEmail;
 }
 
-export async function syncCloudSqlToSupabase(options: { confirm?: boolean } = {}): Promise<SupabaseSyncSummary> {
+export async function syncCloudSqlToSupabase(options: { confirm?: boolean; backupVerified?: boolean; backupReference?: string } = {}): Promise<SupabaseSyncSummary> {
   const databaseUrl = (process.env.DATABASE_URL || '').toLowerCase();
   if (databaseUrl.includes('.supabase.co') || databaseUrl.includes('.supabase.com')) {
     return {
@@ -203,6 +208,16 @@ export async function syncCloudSqlToSupabase(options: { confirm?: boolean } = {}
   // Validate the complete destination schema before allowing any write.
   const destinationStatus = await getCloudSqlSupabaseStatus();
   const destinationReady = destinationStatus.fullCloudSqlSchemaReady && destinationStatus.customerTablesReady;
+  const mirrorTableNames = ['users', 'cards', 'transactions', 'loans', 'investments', 'compliance_codes', 'support_messages'];
+  const sourceCounts: Record<string, number> = {
+    users: cloudUsers.length, cards: cloudCards.length, transactions: cloudTransactions.length,
+    loans: cloudLoans.length, investments: cloudInvestments.length,
+    compliance_codes: cloudCompliance.length, support_messages: cloudSupport.length,
+  };
+  const destinationCounts = Object.fromEntries(await Promise.all(
+    mirrorTableNames.map(async (table) => [table, await exactTableCount(client, table)] as const)
+  )) as Record<string, number | null>;
+  const countCheckUnavailable = Object.values(destinationCounts).some((count) => count === null);
   if (options.confirm === true && !destinationReady) {
     return {
       ok: false,
@@ -245,12 +260,25 @@ export async function syncCloudSqlToSupabase(options: { confirm?: boolean } = {}
         complianceCodes: cloudCompliance.length,
         supportMessages: cloudSupport.length,
       },
-      warnings: destinationReady ? [] : ['Required Supabase schema is incomplete. Apply both migrations before attempting a sync.'],
+      warnings: [
+        ...(destinationReady ? [] : ['Required Supabase schema is incomplete. Apply both migrations before attempting a sync.']),
+        ...(countCheckUnavailable ? ['One or more destination row counts could not be read; reconciliation is incomplete.'] : []),
+      ],
       message: destinationReady
-        ? `PREVIEW ONLY — ${cloudUsers.length} users, ${cloudCards.length} cards, ${cloudTransactions.length} transactions, ${cloudLoans.length} loans, ${cloudInvestments.length} investments, ${cloudCompliance.length} compliance records, and ${cloudSupport.length} support messages found. ${linkedUsers} legacy users match existing Supabase Auth accounts. No records have been changed.`
+        ? `PREVIEW ONLY — source rows: ${JSON.stringify(sourceCounts)}. Existing destination rows: ${JSON.stringify(destinationCounts)}. ${linkedUsers} legacy users match existing Supabase Auth accounts. Matching counts alone do not prove row-level equality. No records have been changed.`
         : 'PREVIEW BLOCKED — required Supabase tables are missing. No records have been changed. Apply both migrations before syncing.',
     };
   }
+  if (options.confirm === true && (options.backupVerified !== true || !options.backupReference?.trim())) {
+    return {
+      ok: false, fullSchemaSynced: false, usersLinked: 0, profilesSynced: 0,
+      customerAccountsSynced: 0, customerTransactionsSynced: 0, customerSupportSynced: 0,
+      mirroredTables: { users: 0, cards: 0, transactions: 0, loans: 0, investments: 0, complianceCodes: 0, supportMessages: 0 },
+      warnings: ['A verified, restorable Cloud SQL backup must be confirmed and its backup reference recorded before any write.'],
+      message: 'Sync blocked. Verify a restorable backup of the original Cloud SQL database, then provide its backup reference.',
+    };
+  }
+
   const uidByUserId = new Map<number, string>();
   let usersLinked = 0;
   let profilesSynced = 0;
@@ -583,12 +611,23 @@ export async function syncCloudSqlToSupabase(options: { confirm?: boolean } = {}
     );
   }
 
-  const message = fullSchemaReady
-    ? `Synced ${mirroredTables.users} client accounts, ${mirroredTables.cards} virtual cards, ${mirroredTables.transactions} transactions, and ${mirroredTables.complianceCodes} compliance records from Google Cloud SQL to Supabase.`
-    : `Synced ${profilesSynced} customer profiles, ${customerAccountsSynced} accounts, and ${customerTransactionsSynced} transactions to Supabase. Apply the 20261212090000_cloudsql_full_schema_sync.sql migration in Supabase to mirror cards, loans, investments, and compliance codes too.`;
+  const postSyncCounts = Object.fromEntries(await Promise.all(
+    mirrorTableNames.map(async (table) => [table, await exactTableCount(client, table)] as const)
+  )) as Record<string, number | null>;
+  for (const table of mirrorTableNames) {
+    const actual = postSyncCounts[table];
+    const expected = sourceCounts[table];
+    if (actual === null || actual < expected) {
+      warnings.push(`Row-count reconciliation failed for ${table}: expected at least ${expected}, destination reports ${actual ?? 'unavailable'}.`);
+    }
+  }
+
+  const message = warnings.length === 0
+    ? `Sync completed and mirror-table row-count checks passed. Backup reference: ${options.backupReference?.trim()}.`
+    : `Sync is incomplete or requires review. Some tables may have been written. Deterministic upserts can be retried, but do not cut over until warnings are resolved. Backup reference: ${options.backupReference?.trim()}.`;
 
   return {
-    ok: true,
+    ok: warnings.length === 0,
     fullSchemaSynced: fullSchemaReady,
     usersLinked,
     profilesSynced,
