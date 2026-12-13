@@ -108,7 +108,7 @@ interface AdminDashboardProps {
     subject: string;
     message: string;
   }) => Promise<{ ok: boolean; error?: string }>;
-  onSyncToSupabase?: () => Promise<{ ok: boolean; message?: string; error?: string }>;
+  onSyncToSupabase?: (confirm?: boolean) => Promise<{ ok: boolean; message?: string; error?: string }>;
 }
 
 const CURRENCIES: CurrencyCode[] = ['USD', 'EUR', 'JPY', 'KRW'];
@@ -626,13 +626,30 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                     onClick={async () => {
                       setSyncingSupabase(true);
                       setFeedback(null);
-                      const res = await onSyncToSupabase();
-                      setSyncingSupabase(false);
-                      setFeedback(
-                        res.ok
-                          ? { type: 'ok', text: res.message || 'Records synced to Supabase.' }
-                          : { type: 'err', text: res.error || 'Could not sync records to Supabase.' }
-                      );
+                      try {
+                        const preview = await onSyncToSupabase(false);
+                        if (!preview.ok) {
+                          setFeedback({ type: 'err', text: preview.error || 'Sync preview failed.' });
+                          return;
+                        }
+                        const approved = window.confirm(
+                          `${preview.message || 'Review the synchronization preview.'}\\n\\nNo records have been changed yet. Continue with the data sync?`
+                        );
+                        if (!approved) {
+                          setFeedback({ type: 'ok', text: 'Preview completed. No records were changed.' });
+                          return;
+                        }
+                        const result = await onSyncToSupabase(true);
+                        setFeedback(
+                          result.ok
+                            ? { type: 'ok', text: result.message || 'Records synced to Supabase.' }
+                            : { type: 'err', text: result.error || 'Sync did not complete cleanly. Review warnings before retrying.' }
+                        );
+                      } catch {
+                        setFeedback({ type: 'err', text: 'Could not complete the Supabase sync request.' });
+                      } finally {
+                        setSyncingSupabase(false);
+                      }
                     }}
                     className="inline-flex items-center gap-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 px-4 py-2 text-xs font-semibold text-slate-800 dark:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-700 whitespace-nowrap min-h-[38px] disabled:opacity-50"
                   >
