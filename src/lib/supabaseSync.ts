@@ -102,7 +102,7 @@ export async function getCloudSqlSupabaseStatus(): Promise<SupabaseSyncStatus> {
   const [
     hasAccounts, hasCustomerTransactions, hasCustomerSupport,
     hasUsers, hasCards, hasTransactions, hasLoans, hasInvestments,
-    hasCompliance, hasSupportMessages, hasSettings,
+    hasCompliance, hasSupportMessages, hasSettings, hasProfiles,
   ] = await Promise.all([
     tableExistsInSupabase(client, 'customer_accounts'),
     tableExistsInSupabase(client, 'customer_transactions'),
@@ -115,13 +115,14 @@ export async function getCloudSqlSupabaseStatus(): Promise<SupabaseSyncStatus> {
     tableExistsInSupabase(client, 'compliance_codes'),
     tableExistsInSupabase(client, 'support_messages'),
     tableExistsInSupabase(client, 'app_settings'),
+    tableExistsInSupabase(client, 'profiles'),
   ]);
 
   return {
     supabaseConfigured: true,
     customerTablesReady: hasAccounts && hasCustomerTransactions && hasCustomerSupport,
     fullCloudSqlSchemaReady: hasUsers && hasCards && hasTransactions && hasLoans &&
-      hasInvestments && hasCompliance && hasSupportMessages && hasSettings,
+      hasInvestments && hasCompliance && hasSupportMessages && hasSettings && hasProfiles,
   };
 }
 
@@ -201,7 +202,8 @@ export async function syncCloudSqlToSupabase(options: { confirm?: boolean } = {}
 
   // Validate the complete destination schema before allowing any write.
   const destinationStatus = await getCloudSqlSupabaseStatus();
-  if (options.confirm === true && !destinationStatus.fullCloudSqlSchemaReady) {
+  const destinationReady = destinationStatus.fullCloudSqlSchemaReady && destinationStatus.customerTablesReady;
+  if (options.confirm === true && !destinationReady) {
     return {
       ok: false,
       fullSchemaSynced: false,
@@ -215,8 +217,8 @@ export async function syncCloudSqlToSupabase(options: { confirm?: boolean } = {}
         loans: cloudLoans.length, investments: cloudInvestments.length,
         complianceCodes: cloudCompliance.length, supportMessages: cloudSupport.length,
       },
-      warnings: ['Destination schema is incomplete. No records were written. Apply and verify the complete migration first.'],
-      message: 'Sync blocked: all eight Cloud SQL mirror tables must exist before data can be written.',
+      warnings: ['Destination schema is incomplete. No records were written. Apply and verify both customer-dashboard and full mirror migrations first.'],
+      message: 'Sync blocked: the customer dashboard tables, profiles table, and all Cloud SQL mirror tables must exist before data can be written.',
     };
   }
 
@@ -227,7 +229,7 @@ export async function syncCloudSqlToSupabase(options: { confirm?: boolean } = {}
   if (options.confirm !== true) {
     const status = destinationStatus;
     return {
-      ok: true,
+      ok: destinationReady,
       fullSchemaSynced: status.fullCloudSqlSchemaReady,
       usersLinked: linkedUsers,
       profilesSynced: 0,
@@ -243,8 +245,10 @@ export async function syncCloudSqlToSupabase(options: { confirm?: boolean } = {}
         complianceCodes: cloudCompliance.length,
         supportMessages: cloudSupport.length,
       },
-      warnings: status.fullCloudSqlSchemaReady ? [] : ['Full Cloud SQL schema migration is not completely installed.'],
-      message: 'PREVIEW ONLY — no records were changed. Review the source counts and linked-account count, then explicitly confirm the sync.',
+      warnings: destinationReady ? [] : ['Required Supabase schema is incomplete. Apply both migrations before attempting a sync.'],
+      message: destinationReady
+        ? `PREVIEW ONLY — ${cloudUsers.length} users, ${cloudCards.length} cards, ${cloudTransactions.length} transactions, ${cloudLoans.length} loans, ${cloudInvestments.length} investments, ${cloudCompliance.length} compliance records, and ${cloudSupport.length} support messages found. ${linkedUsers} legacy users match existing Supabase Auth accounts. No records have been changed.`
+        : 'PREVIEW BLOCKED — required Supabase tables are missing. No records have been changed. Apply both migrations before syncing.',
     };
   }
   const uidByUserId = new Map<number, string>();
@@ -419,7 +423,7 @@ export async function syncCloudSqlToSupabase(options: { confirm?: boolean } = {}
   }
 
   // 3. Mirror full Cloud SQL banking tables if 20261212090000_cloudsql_full_schema_sync.sql is applied
-  const fullSchemaReady = destinationStatus.fullCloudSqlSchemaReady;
+  const fullSchemaReady = destinationReady;
 
   const mirroredTables = {
     users: 0,
