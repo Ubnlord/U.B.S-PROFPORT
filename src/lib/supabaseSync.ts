@@ -146,6 +146,16 @@ async function loadSupabaseAuthUsersByEmail(client: SupabaseClient): Promise<Map
 }
 
 export async function syncCloudSqlToSupabase(options: { confirm?: boolean } = {}): Promise<SupabaseSyncSummary> {
+  const databaseUrl = (process.env.DATABASE_URL || '').toLowerCase();
+  if (/\\.supabase\\.(co|com)(:|\\/|$)/.test(databaseUrl)) {
+    return {
+      ok: false, fullSchemaSynced: false, usersLinked: 0, profilesSynced: 0,
+      customerAccountsSynced: 0, customerTransactionsSynced: 0, customerSupportSynced: 0,
+      mirroredTables: { users: 0, cards: 0, transactions: 0, loans: 0, investments: 0, complianceCodes: 0, supportMessages: 0 },
+      warnings: ['DATABASE_URL points to Supabase; the source and destination may be the same database.'],
+      message: 'Sync blocked to prevent copying a database into itself. Restore the Cloud SQL source connection before syncing.',
+    };
+  }
   const client = getSupabaseAdminClient();
   if (!client) {
     return {
@@ -246,6 +256,10 @@ export async function syncCloudSqlToSupabase(options: { confirm?: boolean } = {}
     const uid = (row.uid?.trim() && knownAuthUids.has(row.uid.trim()) ? row.uid.trim() : '') || authByEmail.get(cleanEmail) || '';
 
     // Never create accounts with unknown temporary passwords and never mutate the source database.
+    if (!uid) {
+      warnings.push(`No existing Supabase Auth account matched legacy user record ${row.id}; linked profile and customer dashboard rows will be skipped.`);
+    }
+
     if (uid) {
       uidByUserId.set(row.id, uid);
       if (row.uid !== uid) {
@@ -433,9 +447,10 @@ export async function syncCloudSqlToSupabase(options: { confirm?: boolean } = {}
           id: c.id,
           user_id: c.userId,
           card_type: c.cardType,
-          card_number: c.cardNumber,
+          // Never copy full PAN or CVV into the destination mirror.
+          card_number: c.cardNumber ? `••••••••••••${c.cardNumber.slice(-4)}` : '',
           expiry_date: c.expiryDate,
-          cvv: c.cvv,
+          cvv: '',
           cardholder_name: c.cardholderName,
           status: c.status,
           daily_limit: c.dailyLimit,
