@@ -633,13 +633,18 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                           return;
                         }
                         const approved = window.confirm(
-                          `${preview.message || 'Review the synchronization preview.'}\n\nNo records have been changed yet. Continue with the data sync?`
+                          `${preview.message || 'Review the synchronization preview.'}\n\nConfirm that you have created and tested a restorable backup of the original Cloud SQL database.`
                         );
                         if (!approved) {
                           setFeedback({ type: 'ok', text: 'Preview completed. No records were changed.' });
                           return;
                         }
-                        const result = await onSyncToSupabase(true);
+                        const backupReference = window.prompt('Enter the verified Cloud SQL backup identifier or reference. Sync is blocked if this is blank.');
+                        if (!backupReference?.trim()) {
+                          setFeedback({ type: 'err', text: 'Sync cancelled: a verified backup reference is required. No records were changed.' });
+                          return;
+                        }
+                        const result = await onSyncToSupabase(true, backupReference.trim());
                         setFeedback(
                           result.ok
                             ? { type: 'ok', text: result.message || 'Records synced to Supabase.' }
