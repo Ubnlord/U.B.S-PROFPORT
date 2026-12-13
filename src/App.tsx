@@ -432,6 +432,23 @@ export default function App() {
           }
           return { ok: false, error: res.error };
         }}
+        onSyncToSupabase={async () => {
+          const res = await apiRequest<{
+            result?: { message?: string };
+            overview?: AdminDashboardPayload;
+          }>('/api/admin/supabase-sync', {
+            method: 'POST',
+            token: adminToken,
+            role: 'admin',
+          });
+          if (res.ok) {
+            if (res.data?.overview) {
+              setAdminOverview(res.data.overview);
+            }
+            return { ok: true, message: res.data?.result?.message };
+          }
+          return { ok: false, error: res.error };
+        }}
       />
     );
   }

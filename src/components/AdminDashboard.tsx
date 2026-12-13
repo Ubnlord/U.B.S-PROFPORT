@@ -12,6 +12,7 @@ import {
   Menu,
   MessageSquare,
   Moon,
+  RefreshCw,
   Search,
   Send,
   Sun,
@@ -107,6 +108,7 @@ interface AdminDashboardProps {
     subject: string;
     message: string;
   }) => Promise<{ ok: boolean; error?: string }>;
+  onSyncToSupabase?: () => Promise<{ ok: boolean; message?: string; error?: string }>;
 }
 
 const CURRENCIES: CurrencyCode[] = ['USD', 'EUR', 'JPY', 'KRW'];
@@ -130,10 +132,12 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   onProcessTransaction,
   onReplySupport,
   onSendAdminMessage,
+  onSyncToSupabase,
 }) => {
   const [activeTab, setActiveTab] = useState<AdminTab>('overview');
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [feedback, setFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
+  const [syncingSupabase, setSyncingSupabase] = useState(false);
 
   // Modals on Clients / Header
   const [createModalOpen, setCreateModalOpen] = useState(false);
@@ -604,6 +608,39 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                   </button>
                 </div>
               </div>
+
+              {onSyncToSupabase && (
+                <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 px-5 py-4">
+                  <div className="min-w-0">
+                    <div className="text-sm font-semibold text-slate-900 dark:text-white">
+                      Supabase Record Synchronization
+                    </div>
+                    <p className="text-xs text-slate-500 dark:text-slate-400">
+                      Sync client accounts, balances, cards, transactions, loans, investments, and
+                      compliance records to Supabase.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={syncingSupabase}
+                    onClick={async () => {
+                      setSyncingSupabase(true);
+                      setFeedback(null);
+                      const res = await onSyncToSupabase();
+                      setSyncingSupabase(false);
+                      setFeedback(
+                        res.ok
+                          ? { type: 'ok', text: res.message || 'Records synced to Supabase.' }
+                          : { type: 'err', text: res.error || 'Could not sync records to Supabase.' }
+                      );
+                    }}
+                    className="inline-flex items-center gap-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 px-4 py-2 text-xs font-semibold text-slate-800 dark:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-700 whitespace-nowrap min-h-[38px] disabled:opacity-50"
+                  >
+                    <RefreshCw className={`h-3.5 w-3.5 ${syncingSupabase ? 'animate-spin' : ''}`} />
+                    <span>{syncingSupabase ? 'Syncing to Supabase...' : 'Sync to Supabase'}</span>
+                  </button>
+                </div>
+              )}
 
               {/* Priority Operations Triage Grid */}
               <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">

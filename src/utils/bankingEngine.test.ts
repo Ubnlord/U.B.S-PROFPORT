@@ -37,6 +37,7 @@ import {
   resolveServerSupabaseConfig,
 } from '../lib/supabaseConfig.ts';
 import { resolvePostgresPoolConfig } from '../db/index.ts';
+import { buildSupabaseUserMirrorRow } from '../lib/supabaseSync.ts';
 
 test('convertCurrency & getExchangeRateRatio convert accurately across USD, EUR, JPY, and KRW', () => {
   const eur = convertCurrency(1000, 'USD', 'EUR', DEFAULT_RATES);
@@ -167,6 +168,28 @@ test('passwordAuth hashes passwords with scrypt and signs/verifies HMAC session 
 
   const tampered = `${token.slice(0, -2)}xx`;
   assert.equal(verifySessionToken(tampered), null);
+
+  const prevSessionSecret = process.env.SESSION_SECRET;
+  const prevServiceKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
+  try {
+    delete process.env.SESSION_SECRET;
+    process.env.SUPABASE_SERVICE_ROLE_KEY = 'sb_secret_test_key_for_hmac_derivation_1234';
+    const derivedToken = signSessionToken({
+      sub: 'user:99',
+      userId: 99,
+      email: 'derived@ubs-profort.ch',
+      role: 'user',
+    });
+    assert.equal(verifySessionToken(derivedToken)?.userId, 99);
+
+    process.env.SUPABASE_SERVICE_ROLE_KEY = 'sb_secret_different_key_for_hmac_derivation_9999';
+    assert.equal(verifySessionToken(derivedToken), null);
+  } finally {
+    if (prevSessionSecret === undefined) delete process.env.SESSION_SECRET;
+    else process.env.SESSION_SECRET = prevSessionSecret;
+    if (prevServiceKey === undefined) delete process.env.SUPABASE_SERVICE_ROLE_KEY;
+    else process.env.SUPABASE_SERVICE_ROLE_KEY = prevServiceKey;
+  }
 });
 
 test('wire_transfer enforces sequential COT -> TAX -> IMF active paid codes and rejects unpaid/wrong codes', () => {
@@ -505,5 +528,49 @@ test('resolvePostgresPoolConfig supports DATABASE_URL with cloud SSL and SQL_* f
   });
   assert.equal(sqlFieldsCfg.host, '127.0.0.1');
   assert.equal(sqlFieldsCfg.database, 'banking');
+});
+
+test('buildSupabaseUserMirrorRow maps Cloud SQL user fields cleanly without exposing passwordHash', () => {
+  const row = buildSupabaseUserMirrorRow(
+    {
+      id: 7,
+      uid: null,
+      email: 'client@ubs-profort.ch',
+      passwordHash: 'scrypt:salt:secret',
+      fullName: 'Claire Moreau',
+      role: 'user',
+      status: 'active',
+      preferredCurrency: 'EUR',
+      preferredLanguage: 'fr',
+      profileImage: null,
+      phone: '+41 22 555 0100',
+      county: 'Geneva',
+      country: 'Switzerland',
+      homeAddress: 'Rue du Lac 8',
+      city: 'Geneva',
+      state: 'GE',
+      postalCode: '1204',
+      dateOfBirth: '1989-03-11',
+      occupation: 'Director',
+      accountType: 'Private Checking',
+      accountNumber: '8812345678',
+      iban: 'CH93 0076 2011 8812 3456 7800',
+      balanceUsd: 0,
+      balanceEur: 5400,
+      balanceJpy: 0,
+      balanceKrw: 0,
+      requireTaxCode: true,
+      requireCotCode: true,
+      requireImfCode: true,
+      createdAt: new Date('2026-12-01T10:00:00.000Z'),
+    },
+    'supa-uuid-123'
+  );
+
+  assert.equal(row.id, 7);
+  assert.equal(row.uid, 'supa-uuid-123');
+  assert.equal(row.balance_eur, 5400);
+  assert.equal('password_hash' in row, false);
+  assert.equal('passwordHash' in row, false);
 });
 

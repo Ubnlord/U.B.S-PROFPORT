@@ -8,6 +8,13 @@ function getSessionSecret(): string {
   if (configured && configured.length >= 16) {
     return configured;
   }
+  const serviceKey = process.env.SUPABASE_SERVICE_ROLE_KEY?.trim();
+  if (serviceKey && serviceKey.length >= 16) {
+    return crypto
+      .createHmac('sha256', serviceKey)
+      .update('ubs-profort:session-signing-v1')
+      .digest('hex');
+  }
   if (
     !warnedEphemeralSecret &&
     (process.env.NODE_ENV === 'production' || process.env.VERCEL === '1')

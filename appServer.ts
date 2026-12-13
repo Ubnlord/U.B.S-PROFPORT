@@ -55,6 +55,10 @@ import {
 import { signSessionToken } from './src/utils/passwordAuth.ts';
 import { getSupabaseAdminClient } from './src/lib/supabaseAdmin.ts';
 import {
+  getCloudSqlSupabaseStatus,
+  syncCloudSqlToSupabase,
+} from './src/lib/supabaseSync.ts';
+import {
   resolveBrowserSupabaseConfig,
   resolveServerSupabaseConfig,
 } from './src/lib/supabaseConfig.ts';
@@ -92,6 +96,13 @@ app.use((req, res, next) => {
     (req.secure || req.headers['x-forwarded-proto'] === 'https')
   ) {
     res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
+  }
+  next();
+});
+
+app.use((req, _res, next) => {
+  if (req.body !== undefined && !(req as express.Request & { _body?: boolean })._body) {
+    (req as express.Request & { _body?: boolean })._body = true;
   }
   next();
 });
@@ -1743,6 +1754,30 @@ app.post('/api/admin/messages', requireAuth, requireAdminSession, async (req, re
   } catch (error) {
     console.error('POST /api/admin/messages failed:', error);
     res.status(500).json({ error: 'Failed to send administrator message.' });
+  }
+});
+
+app.get('/api/admin/supabase-status', requireAuth, requireAdminSession, async (_req, res) => {
+  try {
+    const status = await getCloudSqlSupabaseStatus();
+    res.json(status);
+  } catch (error) {
+    console.error('GET /api/admin/supabase-status failed:', error);
+    res.status(500).json({ error: 'Unable to check Supabase sync status.' });
+  }
+});
+
+app.post('/api/admin/supabase-sync', requireAuth, requireAdminSession, async (_req, res) => {
+  try {
+    const result = await syncCloudSqlToSupabase();
+    if (!result.ok) {
+      return res.status(503).json({ error: result.message, result });
+    }
+    const overview = await getAdminOverviewData();
+    res.json({ result, overview });
+  } catch (error) {
+    console.error('POST /api/admin/supabase-sync failed:', error);
+    res.status(500).json({ error: 'Failed to sync Google Cloud SQL records to Supabase.' });
   }
 });
 
