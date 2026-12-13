@@ -108,7 +108,7 @@ interface AdminDashboardProps {
     subject: string;
     message: string;
   }) => Promise<{ ok: boolean; error?: string }>;
-  onSyncToSupabase?: (confirm?: boolean) => Promise<{ ok: boolean; message?: string; error?: string }>;
+  onSyncToSupabase?: (confirm?: boolean, backupReference?: string) => Promise<{ ok: boolean; message?: string; error?: string }>;
 }
 
 const CURRENCIES: CurrencyCode[] = ['USD', 'EUR', 'JPY', 'KRW'];
