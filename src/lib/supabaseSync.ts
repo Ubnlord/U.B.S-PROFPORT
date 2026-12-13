@@ -147,7 +147,7 @@ async function loadSupabaseAuthUsersByEmail(client: SupabaseClient): Promise<Map
 
 export async function syncCloudSqlToSupabase(options: { confirm?: boolean } = {}): Promise<SupabaseSyncSummary> {
   const databaseUrl = (process.env.DATABASE_URL || '').toLowerCase();
-  if (/\\.supabase\\.(co|com)(:|\\/|$)/.test(databaseUrl)) {
+  if (databaseUrl.includes('.supabase.co') || databaseUrl.includes('.supabase.com')) {
     return {
       ok: false, fullSchemaSynced: false, usersLinked: 0, profilesSynced: 0,
       customerAccountsSynced: 0, customerTransactionsSynced: 0, customerSupportSynced: 0,
