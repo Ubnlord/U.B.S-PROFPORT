@@ -432,7 +432,7 @@ export default function App() {
           }
           return { ok: false, error: res.error };
         }}
-        onSyncToSupabase={async (confirm = false) => {
+        onSyncToSupabase={async (confirm = false, backupReference?: string) => {
           const res = await apiRequest<{
             result?: { message?: string };
             overview?: AdminDashboardPayload;
@@ -440,7 +440,7 @@ export default function App() {
             method: 'POST',
             token: adminToken,
             role: 'admin',
-            body: { confirm },
+            body: { confirm, backupVerified: Boolean(backupReference), backupReference },
           });
           if (res.ok) {
             if (res.data?.overview) {
