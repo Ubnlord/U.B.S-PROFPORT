@@ -269,6 +269,16 @@ export async function syncCloudSqlToSupabase(options: { confirm?: boolean; backu
         : 'PREVIEW BLOCKED — required Supabase tables are missing. No records have been changed. Apply both migrations before syncing.',
     };
   }
+  if (options.confirm === true && countCheckUnavailable) {
+    return {
+      ok: false, fullSchemaSynced: false, usersLinked: 0, profilesSynced: 0,
+      customerAccountsSynced: 0, customerTransactionsSynced: 0, customerSupportSynced: 0,
+      mirroredTables: { users: 0, cards: 0, transactions: 0, loans: 0, investments: 0, complianceCodes: 0, supportMessages: 0 },
+      warnings: ['Destination row counts are unavailable. No records were written because reconciliation could not be established.'],
+      message: 'Sync blocked: destination row-count checks must be available before importing customer data.',
+    };
+  }
+
   if (options.confirm === true && (options.backupVerified !== true || !options.backupReference?.trim())) {
     return {
       ok: false, fullSchemaSynced: false, usersLinked: 0, profilesSynced: 0,
@@ -354,8 +364,7 @@ export async function syncCloudSqlToSupabase(options: { confirm?: boolean; backu
             account_reference: row.accountNumber,
             currency: active.currency,
             balance: Number(active.balance),
-            status:
-              row.status === 'suspended' || row.status === 'blocked' ? row.status : 'active',
+            status: row.status,
             updated_at: new Date().toISOString(),
           },
           { onConflict: 'account_reference' }
@@ -384,14 +393,10 @@ export async function syncCloudSqlToSupabase(options: { confirm?: boolean; backu
           user_id: uid,
           reference: tx.reference,
           transaction_type: tx.type,
-          currency:
-            tx.currency === 'EUR' || tx.currency === 'JPY' || tx.currency === 'KRW'
-              ? tx.currency
-              : 'USD',
+          currency: tx.currency,
           amount: Number(tx.amount),
           description: tx.description,
-          status:
-            tx.status === 'pending' || tx.status === 'rejected' ? tx.status : 'completed',
+          status: tx.status,
           created_at: tx.createdAt ? tx.createdAt.toISOString() : new Date().toISOString(),
         };
       })
@@ -431,8 +436,7 @@ export async function syncCloudSqlToSupabase(options: { confirm?: boolean; backu
           user_id: uid,
           subject: sm.subject,
           message: sm.message,
-          status:
-            sm.status === 'replied' || sm.status === 'closed' ? sm.status : 'open',
+          status: sm.status,
           admin_reply: sm.adminReply ?? null,
           created_at: sm.createdAt ? sm.createdAt.toISOString() : new Date().toISOString(),
           replied_at: sm.repliedAt ? sm.repliedAt.toISOString() : null,
